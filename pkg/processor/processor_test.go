@@ -401,6 +401,68 @@ func Test_evaluateSilences(t *testing.T) {
 
 }
 
+func TestProcessorReloadAfterEmptyPoll(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	loader := mocks.NewMockPrometheusLoader(ctrl)
+	am := mocks.NewMockAlertManagerLoader(ctrl)
+	current := testRules(t, `{"strategies":[{"match":{"allOf":["namespace"]},"within":"24h","from":"start"}]}`)
+	gc, err := NewGroupsCollection(current)
+	require.NoError(t, err)
+	p := &processor{loader: loader, amLoader: am, groupsCollection: gc, rulesSource: func() *RulesSnapshot { return current }}
+	now := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	loader.EXPECT().LoadQuery(gomock.Any(), gomock.Any(), now).Return(nil, nil)
+	am.EXPECT().SilencedAlerts().Return(nil, nil)
+	_, err = p.loadAlerts(context.Background(), now)
+	require.NoError(t, err)
+
+	current = testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"24h","from":"start"}]}`)
+	loader.EXPECT().LoadQuery(gomock.Any(), gomock.Any(), now.Add(time.Minute)).Return([]model.LabelSet{
+		{"alertname": "A", "namespace": "ns", "node": "n1"},
+		{"alertname": "B", "namespace": "ns", "node": "n2"},
+	}, nil)
+	am.EXPECT().SilencedAlerts().Return(nil, nil)
+	got, err := p.loadAlerts(context.Background(), now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.NotEmpty(t, got[0]["group_id"])
+	require.NotEmpty(t, got[1]["group_id"])
+	require.NotEqual(t, got[0]["group_id"], got[1]["group_id"], "first alerts after an empty poll must use the new node rule")
+	require.Same(t, current, p.groupsCollection.rules)
+}
+
+func TestAdoptRulesDeduplicatesLabelMatchers(t *testing.T) {
+	old := testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"24h","from":"start"}]}`)
+	gc, err := NewGroupsCollection(old)
+	require.NoError(t, err)
+	now := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+	alerts := []model.LabelSet{
+		{"alertname": "A", "node": "n1", "tenant": "t1"},
+		{"alertname": "B", "node": "n1", "tenant": "t1"},
+		{"alertname": "C", "node": "n1", "tenant": "t2"},
+		{"alertname": "D", "node": "n2", "tenant": "t1"},
+	}
+	batch := func() []model.LabelSet {
+		out := make([]model.LabelSet, len(alerts))
+		for i, alert := range alerts {
+			out[i] = maps.Clone(alert)
+		}
+		return out
+	}
+	assigned := gc.ProcessAlertsBatch(batch(), now)
+	p := &processor{groupsCollection: gc, assignedAlerts: assigned}
+	replacement := testRules(t, `{"strategies":[{"match":{"allOf":["tenant"]},"within":"24h","from":"start"},{"match":{"allOf":["tenant"]},"within":"48h","from":"end"}]}`)
+	for n := 1; n <= 2; n++ {
+		at := now.Add(time.Duration(n) * time.Minute)
+		require.NoError(t, p.adoptRules(replacement, at))
+		// Three incident/tenant pairs, each with two distinct strategies.
+		require.Len(t, p.groupsCollection.Groups, 6)
+		got := p.groupsCollection.ProcessAlertsBatch(batch(), at)
+		require.ElementsMatch(t, assigned, got, "reload must preserve every assignment")
+		require.Len(t, p.groupsCollection.Groups, 6, "the next batch must reuse the regenerated matchers")
+	}
+}
+
 func TestProcessorReloadsMatchersOnRuleChange(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	loader := mocks.NewMockPrometheusLoader(ctrl)
@@ -733,11 +795,11 @@ func TestFirstPollKeepsRecoveredAssignmentsWhenRulesChangedDuringInit(t *testing
 }
 
 func TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved(t *testing.T) {
-	twoRuleSnapshot := func(t *testing.T, excludeC bool) *RulesSnapshot {
+	twoRuleSnapshot := func(t *testing.T, excludeProbes bool) *RulesSnapshot {
 		t.Helper()
 		exclusion := ""
-		if excludeC {
-			exclusion = `,"excludeAlerts":[{"alertname":"ChaLifecycleC"}]`
+		if excludeProbes {
+			exclusion = `,"excludeAlerts":[{"alertname":"ChaLifecycleC"},{"alertname":"ChaLifecycleD"}]`
 		}
 		custom := `{"priority":0,"strategies":[{"match":{"allOf":["testgroup"]},"within":"24h","from":"start"` + exclusion + `}]}`
 		rules := make([]*parsedRule, 0, 2)
@@ -762,6 +824,7 @@ func TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved(t *testing.T) {
 		{"alertname": "ChaLifecycleB", "testgroup": "g1", "namespace": "ns1"},
 		{"alertname": "TargetDown", "namespace": "ns2"},
 		{"alertname": "ChaLifecycleC", "testgroup": "g1", "namespace": "ns2"},
+		{"alertname": "ChaLifecycleE", "testgroup": "g2", "namespace": "ns1"},
 	}
 	p := &processor{
 		loader: loader, amLoader: am,
@@ -794,8 +857,24 @@ func TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved(t *testing.T) {
 	require.Equal(t, customID, byName["ChaLifecycleB"])
 	require.Equal(t, defaultID, byName["TargetDown"])
 	require.NotEqual(t, customID, defaultID)
+	probeID := byName["ChaLifecycleE"]
+	require.NotEmpty(t, probeID)
+	require.NotEqual(t, customID, probeID)
+	require.NotEqual(t, defaultID, probeID)
 
-	// Remove the exclusion and reload: existing assignments must not move.
+	// A new probe in E's distinct group proves adoption, not just stable IDs.
+	alerts = append(alerts, model.LabelSet{"alertname": "ChaLifecycleD", "testgroup": "g2", "namespace": "ns2"})
+	withoutReload := initialGroups.ProcessAlertsBatch(batch(), now.Add(time.Minute))
+	var excludedID string
+	for _, alert := range withoutReload {
+		if alert["alertname"] == "ChaLifecycleD" {
+			excludedID = string(alert["group_id"])
+		}
+	}
+	require.NotEmpty(t, excludedID)
+	require.NotEqual(t, probeID, excludedID, "negative control: the old exclusion must keep D out of E's incident")
+
+	// Remove the exclusions and reload: existing assignments must not move.
 	current = twoRuleSnapshot(t, false)
 	// Assignments stay alive while the alert keeps firing: each poll
 	// extends the covered interval, so batches chained within the tolerance
@@ -813,6 +892,8 @@ func TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved(t *testing.T) {
 		require.Equal(t, customID, byName["ChaLifecycleB"], "at %s: assigned alert must keep its incident", at)
 		require.Equal(t, defaultID, byName["ChaLifecycleC"], "at %s: assigned alert must keep its incident", at)
 		require.Equal(t, defaultID, byName["TargetDown"], "at %s: assigned alert must keep its incident", at)
+		require.Equal(t, probeID, byName["ChaLifecycleE"], "at %s: the probe anchor must keep its incident", at)
+		require.Equal(t, probeID, byName["ChaLifecycleD"], "at %s: the new probe must follow the removed exclusion", at)
 	}
 }
 

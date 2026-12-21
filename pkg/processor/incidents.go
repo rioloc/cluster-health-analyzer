@@ -151,46 +151,6 @@ func (g GroupMatcher) String() string {
 		g.GroupID, g.RootGroupID, g.Start.Time(), g.Modified.Time(), g.End.Time(), g.Matchers)
 }
 
-func (g GroupMatcher) isSubsetOf(other *GroupMatcher) bool {
-	if g.strategy != other.strategy {
-		return false
-	}
-
-	// Check if all matchers of g are in other.
-	for _, m := range g.Matchers {
-		contains := false
-		for _, om := range other.Matchers {
-			if om.Equals(m) {
-				contains = true
-				break
-			}
-		}
-		if !contains {
-			return false
-		}
-	}
-	return true
-}
-
-func (g *GroupMatcher) expandMatchers(matchers []common.LabelsSubsetMatcher) {
-	for _, m := range matchers {
-		// Check if the matcher is already in the group.
-		// If not, add it.
-		found := false
-
-		for _, gm := range g.Matchers {
-			if gm.Equals(m) {
-				found = true
-				break
-			}
-		}
-
-		if !found {
-			g.Matchers = append(g.Matchers, m)
-		}
-	}
-}
-
 type match struct {
 	GroupMatcher *GroupMatcher
 	TimeDist     time.Duration
@@ -420,17 +380,16 @@ func (gc *GroupsCollection) addIntervalsGroups(intervals []Interval, groupMatche
 		if iGroupMatcher.expandsMatchers() {
 			matchers := gc.rules.alertGroupMatchers(i)
 			for _, g := range gc.rules.filterClaimedMatchers(i.Metric, matchers) {
-				if iGroupMatcher.isSubsetOf(g) {
-					iGroupMatcher.expandMatchers(g.Matchers)
+				g.RootGroupID = iGroupMatcher.RootGroupID
+				// Reuse both registered matchers and candidates from this batch.
+				existing := gc.equivalentGroup(g)
+				if existing == nil {
+					existing = newGc.equivalentGroup(g)
+				}
+				if existing != nil {
+					existing.update(i)
 				} else {
-					g.RootGroupID = iGroupMatcher.RootGroupID
-					// A batch may regenerate a matcher an existing group already
-					// covers: refresh that group instead of adding a duplicate.
-					if existing := gc.equivalentGroup(g); existing != nil {
-						existing.update(i)
-					} else {
-						newGc.AddGroup(g)
-					}
+					newGc.AddGroup(g)
 				}
 			}
 		}

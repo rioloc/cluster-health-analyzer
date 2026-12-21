@@ -2,7 +2,9 @@ package tests
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,18 +15,17 @@ import (
 	"github.com/openshift/cluster-health-analyzer/test/integration/framework"
 )
 
-// Long scenario for non-retroactive rule changes: removing an exclusion from
-// the custom IncidentRules ConfigMap must not move alerts that already have
-// an incident. Mirrors the manual test plan in bug_da_verificare_e_fixare.md.
-var _ = Describe("Long incident rules reload scenarios", Serial, Ordered, Label("long", "rules-reload"), func() {
-	const customRulesConfigMap = "cluster-health-analyzer-custom-rules"
+const customRulesConfigMap = "cluster-health-analyzer-custom-rules"
 
-	renderCustomRules := func(runID, excludedAlert string) string {
-		exclusion := ""
-		if excludedAlert != "" {
-			exclusion = fmt.Sprintf("          excludeAlerts:\n            - alertname: %s\n", excludedAlert)
+func renderReloadCustomRules(namespace, runID string, excludedAlerts ...string) string {
+	exclusion := ""
+	if len(excludedAlerts) > 0 {
+		exclusion = "            excludeAlerts:\n"
+		for _, name := range excludedAlerts {
+			exclusion += fmt.Sprintf("              - alertname: %s\n", name)
 		}
-		return fmt.Sprintf(`apiVersion: v1
+	}
+	return fmt.Sprintf(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: %s
@@ -39,22 +40,22 @@ data:
               allOf: [testgroup]
 %s            within: 24h
             from: start
-`, customRulesConfigMap, cfg.Namespace, runID, exclusion)
-	}
+`, customRulesConfigMap, namespace, runID, exclusion)
+}
 
-	renderAlertRule := func(runID string, alertNames []string) string {
-		rules := make([]string, 0, len(alertNames))
-		for _, name := range alertNames {
-			rules = append(rules, fmt.Sprintf(`        - alert: %s
+func renderReloadAlertRule(runID string, alertGroups map[string]string) string {
+	rules := make([]string, 0, len(alertGroups))
+	for _, name := range slices.Sorted(maps.Keys(alertGroups)) {
+		rules = append(rules, fmt.Sprintf(`        - alert: %s
           expr: vector(1)
           for: 30s
           labels:
             severity: warning
-            test_run: %s
-            testgroup: tg-%s
-`, name, runID, runID))
-		}
-		return fmt.Sprintf(`apiVersion: monitoring.coreos.com/v1
+            test_run: %q
+            testgroup: %q
+`, name, runID, alertGroups[name]))
+	}
+	return fmt.Sprintf(`apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: cha-rules-reload-%s
@@ -69,14 +70,19 @@ spec:
       interval: 15s
       rules:
 %s`, runID, runID, strings.Join(rules, ""))
-	}
+}
 
-	It("should preserve incident assignments when an exclusion is removed", SpecTimeout(40*time.Minute), func(specCtx SpecContext) {
+// Removing exclusions must preserve assigned incidents while changing how a
+// new alert is grouped. Run only on a dedicated CHA installation.
+var _ = Describe("Long incident rules reload scenarios", Serial, Ordered, Label("long", "rules-reload"), func() {
+	It("should preserve incident assignments and adopt removed exclusions for new alerts", SpecTimeout(40*time.Minute), func(specCtx SpecContext) {
 		runID := strconv.FormatInt(time.Now().UnixNano(), 10)
 		alertA := "ChaRrldA" + runID
 		alertB := "ChaRrldB" + runID
 		alertC := "ChaRrldC" + runID
-		pattern := "^(" + regexp.QuoteMeta(alertA) + "|" + regexp.QuoteMeta(alertB) + "|" + regexp.QuoteMeta(alertC) + ")$"
+		alertD := "ChaRrldD" + runID
+		alertE := "ChaRrldE" + runID
+		pattern := "^ChaRrld[ABCDE]" + regexp.QuoteMeta(runID) + "$"
 		chaNS := cluster.InNamespace(cfg.Namespace)
 		monitoring := cluster.InNamespace("openshift-monitoring")
 		client, err := framework.NewPrometheusClient(cfg.ThanosURL, cfg.ThanosToken)
@@ -93,6 +99,20 @@ spec:
 			saved, err = chaNS.Get(specCtx, "configmap", customRulesConfigMap)
 			Expect(err).NotTo(HaveOccurred())
 		}
+		// DeferCleanup is LIFO: restore after alert cleanup, even if it fails.
+		DeferCleanup(func(cleanupCtx SpecContext) {
+			By("Restoring the custom rules ConfigMap")
+			if preexisting {
+				Expect(chaNS.Apply(cleanupCtx, saved)).To(Succeed())
+			} else {
+				Eventually(func() (bool, error) {
+					if err := chaNS.Delete(cleanupCtx, "configmap", customRulesConfigMap); err != nil {
+						return false, err
+					}
+					return chaNS.IsGone(cleanupCtx, "configmap", customRulesConfigMap)
+				}, time.Minute, 5*time.Second).WithContext(cleanupCtx).Should(BeTrue(), "Test ConfigMap was not removed")
+			}
+		}, NodeTimeout(2*time.Minute))
 		DeferCleanup(func(cleanupCtx SpecContext) {
 			By("Removing the test PrometheusRule")
 			Eventually(func() (bool, error) {
@@ -107,29 +127,23 @@ spec:
 				present, err := client.HasGroupingData(cleanupCtx, pattern, runID)
 				return !present, err
 			}, 5*time.Minute, 5*time.Second).WithContext(cleanupCtx).Should(BeTrue(), "Test alerts or incidents remain after cleanup")
-
-			By("Restoring the custom rules ConfigMap")
-			if preexisting {
-				Expect(chaNS.Apply(cleanupCtx, saved)).To(Succeed())
-			} else {
-				Eventually(func() (bool, error) {
-					if err := chaNS.Delete(cleanupCtx, "configmap", customRulesConfigMap); err != nil {
-						return false, err
-					}
-					return chaNS.IsGone(cleanupCtx, "configmap", customRulesConfigMap)
-				}, time.Minute, 5*time.Second).WithContext(cleanupCtx).Should(BeTrue(), "Test ConfigMap was not removed")
-			}
 		}, NodeTimeout(8*time.Minute))
 
-		By("Applying custom rules that group by testgroup, excluding alert C")
-		Expect(chaNS.Apply(specCtx, renderCustomRules(runID, alertC))).To(Succeed())
+		By("Applying custom rules that group by testgroup, excluding C and the future probe D")
+		Expect(chaNS.Apply(specCtx, renderReloadCustomRules(cfg.Namespace, runID, alertC, alertD))).To(Succeed())
 		// shortcut: no metric exposes the loaded rules, so wait for the
 		// informer event plus one processing cycle before firing alerts;
 		// firing earlier would let default rules assign the alerts first.
 		time.Sleep(2 * time.Minute)
 
-		By("Firing alerts A, B and C sharing the same testgroup")
-		Expect(monitoring.Apply(specCtx, renderAlertRule(runID, []string{alertA, alertB, alertC}))).To(Succeed())
+		By("Firing A, B and C in one testgroup, and E in a separate probe group")
+		alertGroups := map[string]string{
+			alertA: "tg-" + runID,
+			alertB: "tg-" + runID,
+			alertC: "tg-" + runID,
+			alertE: "tg-probe-" + runID,
+		}
+		Expect(monitoring.Apply(specCtx, renderReloadAlertRule(runID, alertGroups))).To(Succeed())
 
 		groupsByAlert := func() (map[string]string, error) {
 			incidents, err := client.GetIncidents(specCtx, pattern, time.Time{})
@@ -150,30 +164,51 @@ spec:
 			return groups, nil
 		}
 
-		By("Waiting for A and B to share an incident while C is excluded")
+		By("Waiting for A and B to share an incident, with C and E in separate incidents")
+		var before map[string]string
 		Eventually(func() (bool, error) {
 			groups, err := groupsByAlert()
 			if err != nil {
 				return false, err
 			}
-			return groups[alertA] != "" && groups[alertA] == groups[alertB] && groups[alertC] != "" && groups[alertC] != groups[alertA], nil
+			ready := groups[alertA] != "" && groups[alertA] == groups[alertB] &&
+				groups[alertC] != "" && groups[alertC] != groups[alertA] &&
+				groups[alertE] != "" && groups[alertE] != groups[alertA] && groups[alertE] != groups[alertC]
+			if ready {
+				before = groups
+			}
+			return ready, nil
 		}, 10*time.Minute, 10*time.Second).WithContext(specCtx).Should(BeTrue(),
-			"Expected A and B grouped by testgroup and C in a separate incident; groups: %s", groupsByAlert)
-		before, err := groupsByAlert()
-		Expect(err).NotTo(HaveOccurred())
+			"Expected A/B together and C/E separate; groups: %s", groupsByAlert)
 
-		By("Removing the exclusion from the custom rules")
-		Expect(chaNS.Apply(specCtx, renderCustomRules(runID, ""))).To(Succeed())
-
-		By("Verifying assignments survive the rule change")
-		// Two refresh cycles for the reload, then the groups must not move.
+		By("Removing the exclusions from the custom rules")
+		Expect(chaNS.Apply(specCtx, renderReloadCustomRules(cfg.Namespace, runID))).To(Succeed())
+		// As above, allow two refresh cycles before the probe gets an assignment.
 		time.Sleep(2 * time.Minute)
+
+		By("Firing D: it can join E only after adoption of the removed exclusion")
+		// E's distinct group avoids ambiguity from A/B and the preserved C
+		// incident both acquiring a selector for the first testgroup on reload.
+		alertGroups[alertD] = alertGroups[alertE]
+		Expect(monitoring.Apply(specCtx, renderReloadAlertRule(runID, alertGroups))).To(Succeed())
+		Eventually(func() (string, error) {
+			groups, err := groupsByAlert()
+			return groups[alertD], err
+		}, 10*time.Minute, 10*time.Second).WithContext(specCtx).Should(Equal(before[alertE]),
+			"New alert D must join E under the updated rules, not the old exclusions")
+
+		By("Verifying old assignments and the new probe remain stable")
 		Consistently(func() (bool, error) {
 			groups, err := groupsByAlert()
 			if err != nil {
 				return false, err
 			}
-			return groups[alertA] == before[alertA] && groups[alertB] == before[alertB] && groups[alertC] == before[alertC], nil
+			for name, id := range before {
+				if groups[name] != id {
+					return false, nil
+				}
+			}
+			return groups[alertD] == before[alertE], nil
 		}, 3*time.Minute, 15*time.Second).WithContext(specCtx).Should(BeTrue(),
 			"Assignments changed after the rule reload; before: %v, now: %s", before, groupsByAlert)
 	})

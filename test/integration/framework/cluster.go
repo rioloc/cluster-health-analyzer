@@ -90,10 +90,34 @@ func (c *Cluster) GetSelector(ctx context.Context, resourceType, name string) (s
 	return output, nil
 }
 
-// Get returns the YAML of a namespaced resource, so tests can save and
-// restore cluster state they temporarily modify.
+// Get returns a manifest suitable for Apply, without stale server metadata,
+// so tests can restore cluster state they temporarily modify.
 func (c *Cluster) Get(ctx context.Context, resourceType, name string) (string, error) {
-	return c.output(ctx, "get", resourceType, name, "-o", "yaml")
+	output, err := c.output(ctx, "get", resourceType, name, "-o", "json")
+	if err != nil {
+		return "", err
+	}
+	return manifestForApply([]byte(output))
+}
+
+func manifestForApply(data []byte) (string, error) {
+	var resource map[string]interface{}
+	if err := json.Unmarshal(data, &resource); err != nil {
+		return "", fmt.Errorf("decode resource for restore: %w", err)
+	}
+	metadata, ok := resource["metadata"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("resource for restore has no metadata object")
+	}
+	for _, field := range []string{"resourceVersion", "uid", "creationTimestamp", "managedFields", "generation", "deletionTimestamp", "deletionGracePeriodSeconds"} {
+		delete(metadata, field)
+	}
+	if annotations, ok := metadata["annotations"].(map[string]interface{}); ok {
+		delete(annotations, "kubectl.kubernetes.io/last-applied-configuration")
+	}
+	delete(resource, "status")
+	manifest, err := json.Marshal(resource)
+	return string(manifest), err
 }
 
 // --- Deployment Status ---

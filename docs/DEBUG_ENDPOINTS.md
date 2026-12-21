@@ -18,9 +18,9 @@ regenerates.
 The endpoint is included only in builds compiled with the `testonly` tag:
 
 ```sh
-make run        # go run -tags testonly — includes the endpoint
-make build-dev  # go build -tags testonly — includes the endpoint
-make build      # production build — endpoint absent (no-op registration)
+make run              # go run -tags testonly — includes the endpoint
+make build-dev-image  # dev container image — includes the endpoint
+make build            # production binary — endpoint absent (no-op registration)
 ```
 
 When served through the API server, the endpoint inherits the same TLS and
@@ -78,8 +78,10 @@ What to look for:
   matchers. Time-only matchers show no `selectors`.
 - **Window movement** — each processed observation updates `modified`
   (`from: start`) or `end` (`from: end`), moving `reference_time` forward.
-  A matcher stops moving once no alert selects it, even if the incident is
-  still active through other matchers.
+  A matcher stops moving once no observation updates it, even if the incident
+  is still active through other matchers or forced assignments. Compare the
+  registered matcher's reference, not just the synthetic forced root's times;
+  see the [known reload limits](incident-rules-config-map.md#reload-implementation-and-limits).
 - **Pruning** — a group disappears once its retention
   (`max(24h, within)`; `max(120h, within)` for exact) has elapsed from its
   reference time.

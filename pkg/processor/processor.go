@@ -293,7 +293,9 @@ func (p *processor) adoptRules(rules *RulesSnapshot, t time.Time) error {
 			matchers := rules.alertGroupMatchers(interval)
 			for _, m := range rules.filterClaimedMatchers(labels, matchers) {
 				m.GroupID, m.RootGroupID = id, id
-				groups.AddGroup(m)
+				if groups.equivalentGroup(m) == nil {
+					groups.AddGroup(m)
+				}
 			}
 			if i == 0 && !watchdog {
 				// One temporal matcher per incident keeps time-based joining
@@ -359,11 +361,11 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 		}
 		p.stateMu.Lock()
 		// Adoption rebuilds the collection from the recorded assignments of
-		// the PREVIOUS batch. After initialization that memo is still empty:
-		// adopting there would erase the recovered identities. Delay adoption
-		// by one cycle until recordAssignments has run at least once.
+		// the PREVIOUS batch. After initialization that memo is still nil:
+		// adopting there would erase the recovered identities. An empty but
+		// non-nil memo means recordAssignments ran, so adoption is safe.
 		adopt := p.groupsCollection != nil && p.groupsCollection.rules != rules &&
-			len(p.assignedAlerts) > 0
+			p.assignedAlerts != nil
 		if adopt {
 			if err := p.adoptRules(rules, t); err != nil {
 				p.stateMu.Unlock()

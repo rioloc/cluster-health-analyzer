@@ -68,6 +68,57 @@ func TestFilterClaimedMatchers(t *testing.T) {
 	}
 }
 
+func TestParseRulesConfigPriority(t *testing.T) {
+	for _, value := range []string{"100.9", "-0.5", "1.9", "1.0", "1e1", "null", `"10"`, "true", "[]", "{}", "2147483648", "101", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := parseRulesConfig([]byte("rules:\n- name: custom\n  priority: " + value + "\n  strategies:\n" + testNodeStrategy))
+			require.Error(t, err)
+		})
+	}
+	for _, priority := range []int32{0, 1, 50, 100} {
+		t.Run(fmt.Sprint(priority), func(t *testing.T) {
+			rules, err := parseRulesConfig([]byte(fmt.Sprintf("rules:\n- name: custom\n  priority: %d\n  strategies:\n%s", priority, testNodeStrategy)))
+			require.NoError(t, err)
+			require.Equal(t, priority, rules[0].Priority)
+		})
+	}
+	rules, err := parseRulesConfig([]byte(testRulesYAML("custom", testNodeStrategy)))
+	require.NoError(t, err)
+	require.Zero(t, rules[0].Priority, "omitted priority defaults to zero")
+}
+
+func TestLabelMatcherReuseAcrossBatches(t *testing.T) {
+	for _, from := range []string{"start", "end"} {
+		t.Run(from, func(t *testing.T) {
+			// Matching node first also regenerates the secondary namespace matcher.
+			rules := testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"24h","from":"`+from+`"},{"match":{"allOf":["namespace"]},"within":"24h","from":"`+from+`"}]}`)
+			gc, err := NewGroupsCollection(rules)
+			require.NoError(t, err)
+			start := model.Time(1_000_000)
+			interval := func(name string, at model.Time) Interval {
+				return Interval{Metric: model.LabelSet{"alertname": model.LabelValue(name), "node": "n1", "namespace": "ns1"}, Start: at, End: at.Add(time.Minute)}
+			}
+			got := gc.ProcessIntervalsBatch([]Interval{interval("A", start), interval("B", start.Add(time.Minute))})
+			require.Equal(t, got[0].GroupMatcher.RootGroupID, got[1].GroupMatcher.RootGroupID)
+			require.Len(t, gc.Groups, 2, "same-batch candidates must be reused, including the secondary strategy")
+			original := append([]*GroupMatcher(nil), gc.Groups...)
+			later := start.Add(time.Hour)
+			got = gc.ProcessIntervalsBatch([]Interval{interval("C", later)})
+			require.Equal(t, original[0].RootGroupID, got[0].GroupMatcher.RootGroupID)
+			require.Len(t, gc.Groups, 2, "existing matchers must be reused across batches")
+			for i, matcher := range gc.Groups {
+				require.Same(t, original[i], matcher)
+				require.Len(t, matcher.Matchers, 1)
+				want := later
+				if from == "end" {
+					want = later.Add(time.Minute)
+				}
+				require.Equal(t, want, matcher.referenceTime(), "every regenerated label matcher must refresh its timeline")
+			}
+		})
+	}
+}
+
 func TestParseRuleValidation(t *testing.T) {
 	for name, data := range map[string]string{
 		"missing strategies":   `{}`,

@@ -173,7 +173,7 @@ type rulesConfig struct {
 
 type ruleConfig struct {
 	Name       string         `json:"name" yaml:"name"`
-	Priority   int32          `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Priority   yaml.Node      `json:"priority,omitempty" yaml:"priority,omitempty"`
 	Strategies []StrategySpec `json:"strategies" yaml:"strategies"`
 }
 
@@ -195,7 +195,17 @@ func parseRulesConfig(data []byte) ([]*parsedRule, error) {
 	}
 	rules := make([]*parsedRule, 0, len(config.Rules))
 	for i, entry := range config.Rules {
-		rule, err := parseRule(entry.Name, IncidentRuleSpec{Priority: entry.Priority, Strategies: entry.Strategies})
+		var priority int32
+		if entry.Priority.Kind != 0 {
+			// Decoding directly into int32 silently truncates YAML floats.
+			if entry.Priority.ShortTag() != "!!int" {
+				return nil, fmt.Errorf("invalid rule %d: priority must be an integer", i)
+			}
+			if err := entry.Priority.Decode(&priority); err != nil {
+				return nil, fmt.Errorf("invalid rule %d: priority: %w", i, err)
+			}
+		}
+		rule, err := parseRule(entry.Name, IncidentRuleSpec{Priority: priority, Strategies: entry.Strategies})
 		if err != nil {
 			return nil, fmt.Errorf("invalid rule %d: %w", i, err)
 		}

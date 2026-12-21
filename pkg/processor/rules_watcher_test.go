@@ -225,6 +225,32 @@ func TestRulesWatcherKeepsCustomRulesOnInvalidUpdate(t *testing.T) {
 	require.Equal(t, "default", updated.rules[0].Name)
 }
 
+func TestRulesWatcherKeepsSnapshotOnFractionalPriority(t *testing.T) {
+	watcher, _ := testRulesWatcher(t)
+	defaults := watcher.informers[DefaultRulesConfigMapName].GetStore()
+	require.NoError(t, defaults.Add(testDefaultRulesConfigMap(t, testRulesYAML("default", testNodeStrategy))))
+	custom := watcher.informers[CustomRulesConfigMapName].GetStore()
+	payload := func(priority string) string {
+		return "rules:\n- name: custom\n  priority: " + priority + "\n  strategies:\n" + testNodeStrategy
+	}
+	require.NoError(t, custom.Add(testConfigMap(t, CustomRulesConfigMapName, payload("50"))))
+	watcher.rebuild()
+	valid := watcher.GetSnapshot()
+	require.Len(t, valid.rules, 2)
+
+	for _, priority := range []string{"100.9", "-0.5", "1.9"} {
+		require.NoError(t, custom.Update(testConfigMap(t, CustomRulesConfigMapName, payload(priority))))
+		watcher.rebuild()
+		require.Same(t, valid, watcher.GetSnapshot(), "fractional priority %s must not replace valid rules", priority)
+	}
+	require.NoError(t, custom.Update(testConfigMap(t, CustomRulesConfigMapName, payload("40"))))
+	watcher.rebuild()
+	updated := watcher.GetSnapshot()
+	require.NotSame(t, valid, updated)
+	require.EqualValues(t, 40, updated.rules[1].Priority, "a subsequent valid update must still be adopted")
+	require.EqualValues(t, 50, valid.rules[1].Priority, "the previous snapshot remains immutable")
+}
+
 func TestRulesWatcherStartRequiresDefaultRules(t *testing.T) {
 	// A valid custom ConfigMap alone does not satisfy startup.
 	custom := testConfigMap(t, CustomRulesConfigMapName, testRulesYAML("custom", testNodeStrategy))

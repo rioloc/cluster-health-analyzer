@@ -6,7 +6,7 @@ Cluster Health Analyzer (CHA) groups related firing Prometheus alerts into
 alerts belong together using labels, time windows, and precedence, without
 changing the CHA binary.
 
-CHA reads rules from a Kubernetes ConfigMap and watches it for updates. This guide
+CHA reads rules from two Kubernetes ConfigMaps and watches them for updates. This guide
 explains configuration, grouping behavior, verification, and known limits.
 Component health evaluation, TLS, authentication, and silence evaluation are
 configured separately.
@@ -17,7 +17,7 @@ configured separately.
   - [Introduced behavioural changes](#introduced-behavioural-changes)
   - [Known limitations](#known-limitations)
 - [Configuration format and deployment](#configuration-format-and-deployment)
-  - [Default and custom rules ConfigMaps (proposed)](#default-and-custom-rules-configmaps)
+  - [Default and custom rules ConfigMaps](#default-and-custom-rules-configmaps)
 - [Processing responsibilities](#processing-responsibilities)
 - [Namespace selection](#namespace-selection)
 - [Validation and configuration lifecycle](#validation-and-configuration-lifecycle)
@@ -58,13 +58,13 @@ exact fallback window of five days, now expressed as `within: 120h`.
 - **Historical identity recovery — inherited limitation.** Ambiguous exported
   labels or missing history can prevent ID recovery. See
   [recovery evidence](#recovery-evidence-is-lossy) for the cause and behavior.
-- **Live reload does not guarantee assignment preservation.** Only currently
-  firing alerts seed the rebuild, and matcher time references reset. See
-  [reload limitations](#reload-implementation-and-limits).
-- **Live reload preserves an absorbing temporal window per incident.**
-  Incidents that are still firing when the rules change keep a time-only
-  matcher regenerated at the reload time, which can capture alerts the new
-  rules would group elsewhere. See
+- **Live reload preserves recorded firing assignments, not all history.**
+  Resolved alerts do not seed the rebuild, and matcher time references reset.
+  See [reload limitations](#reload-implementation-and-limits).
+- **Eligible temporal matchers can absorb unrelated alerts after reload.**
+  Reload regenerates time-only matchers subject to priority claiming and the
+  Watchdog safeguard. Their windows do not necessarily advance just because
+  an incident remains active. See
   [temporal absorption after a reload](#temporal-absorption-after-a-reload).
 - **Fully tied candidates have no guaranteed global tie-breaker.** See
   [candidate ranking](#ranking-eligible-candidates).
@@ -114,7 +114,7 @@ data:
 |---|---|
 | `rules` | Required, nonempty list of rules. |
 | `name` | Required, nonempty rule name; also used to break priority ties. Use distinct names for predictable ordering. |
-| `priority` | Optional integer in `[0, 100]`; defaults to `0`. Lower values take precedence. Default rules ship at `100`, so user rules always match first. Priority governs the whole grouping of claimed alerts, not only candidate ordering; see [priority claims the whole grouping](#priority-claims-the-whole-grouping). |
+| `priority` | Optional YAML integer in `[0, 100]`; defaults to `0`. Fractions, floating-point scalars (including `1.0`), strings and explicit null are rejected. Lower values take precedence. Default rules ship at `100`; custom rules below `100` take precedence, while equal priorities use the normal tie-breakers. Priority governs the whole grouping of claimed alerts, not only candidate ordering; see [priority claims the whole grouping](#priority-claims-the-whole-grouping). |
 | `strategies` | Required, nonempty ordered list. Earlier strategies take precedence within a rule. |
 | `match` | Required. Use exactly one of `exact: true`, `allOf: [keys]`, `anyOf: [keys]`, or an empty map `{}` for time-only matching. |
 | `within` | Required positive duration, at most `168h` (seven days). Use `h`, `m`, or `s`, including combinations such as `1h30m`; maximum string length is 32 characters. |
@@ -132,16 +132,17 @@ ConfigMap is absent.
 
 ### Default and custom rules ConfigMaps
 
-CHA watches two ConfigMaps, separating shipped defaults from user-defined
-rules: COO keeps reconciling the defaults ConfigMap and never touches the
-custom one.
+CHA implements a two-ConfigMap contract separating shipped defaults from
+user-defined rules. Operator packaging must supply and reconcile the defaults
+without overwriting the user-owned custom ConfigMap; verify the installed COO
+version supports this contract before deployment.
 
-#### Target behavior
+#### Deployment contract
 
-1. COO deploys and reconciles a ConfigMap named
-   `cluster-health-analyzer-default-rules` (the current ConfigMap renamed,
-   carrying the shipped default rules). User edits to it are overwritten by
-   COO on the next reconciliation.
+1. The deploying operator must supply a ConfigMap named
+   `cluster-health-analyzer-default-rules` carrying the shipped default rules.
+   Do not edit this operator-owned object to customize rules: reconciliation
+   may overwrite those edits.
 2. Users put their custom rules in a ConfigMap named by convention
    `cluster-health-analyzer-custom-rules`, in CHA's own namespace, with a
    `rules.yaml` data key using the same schema as the defaults ConfigMap:
@@ -182,29 +183,25 @@ custom one.
   rule set; ordering uses the existing `priority` and `name` tie-breakers.
 - A custom rule with the same `name` as a default rule **replaces** that
   default rule, so users can override shipped rules, not only add to them.
-- Each ConfigMap's payload is validated independently. When a ConfigMap
-  with an invalid `rules.yaml` or a missing `rules.yaml` key appears while
-  valid rules are loaded, CHA keeps the last valid snapshot until a valid
-  update arrives; deleting a ConfigMap is intentional and takes effect
-  (the custom one returns the effective rules to the defaults). The defaults
-  ConfigMap must still be valid for CHA to start.
-- Creating, updating, or deleting the custom ConfigMap rebuilds and publishes
-  a new snapshot, exactly like updates to the defaults ConfigMap today.
-  Deleting the custom ConfigMap returns the effective rules to the defaults.
+- Each ConfigMap's payload is validated independently. During runtime, an
+  invalid remaining source prevents publication of a replacement snapshot.
+- Creation, update and deletion all trigger a rebuild; only changed, valid,
+  nonempty merged rules replace the current snapshot. See the authoritative
+  [runtime lifecycle table](#runtime) for deletion and last-valid behavior.
+  Startup separately requires a valid defaults ConfigMap.
 
 #### RBAC
 
-Two separate RBAC concerns are involved; neither grants per-object permissions,
-because Kubernetes RBAC cannot restrict access by object label or ownership.
-
-**CHA reading the rules (watcher side).** The operator ships a Role granting
-the CHA ServiceAccount `get`, `list`, and `watch` on `configmaps` in CHA's
-namespace, restricted by `resourceNames` to exactly the two ConfigMaps above:
-`cluster-health-analyzer-default-rules` and
-`cluster-health-analyzer-custom-rules`. No other ConfigMap in the namespace is
-readable by CHA, matching the
-[RBAC manifest](../manifests/backend/10_incident_rule_rbac.yaml). The
-RoleBinding associates this Role with the CHA ServiceAccount.
+**CHA reading the rules (watcher side).** The current standalone
+[RBAC manifest](../manifests/backend/10_incident_rule_rbac.yaml) uses a
+ClusterRole and ClusterRoleBinding granting `get`, `list`, and `watch`,
+restricted by `resourceNames` to the defaults and custom ConfigMap names.
+That grant applies across namespaces even though the watcher reads only the
+selected namespace. A namespaced Role/RoleBinding would be narrower, but that
+RBAC change is not implemented here. Other bindings may grant additional access;
+inspect the actual ServiceAccount permissions rather than assuming exclusivity.
+Name-restricted list/watch requests need the `metadata.name` field selector,
+which the watcher supplies.
 
 **Who may write the custom ConfigMap** is outside the scope of this design:
 CHA only reads it. Access for human users to create and update
@@ -354,7 +351,7 @@ To configure a deployment:
 2. Save the example as `incident-rules.yaml`, adjusting its namespace and rules.
    Alternatively, start with the [shipped defaults](../manifests/backend/09_incident_rule_defaults.yaml).
 3. Ensure the CHA ServiceAccount can `get`, `list`, and `watch` the named
-   ConfigMap. The [RBAC manifest](../manifests/backend/10_incident_rule_rbac.yaml)
+   defaults and custom ConfigMaps. The [RBAC manifest](../manifests/backend/10_incident_rule_rbac.yaml)
    provides these permissions for the repository deployment. The watcher uses a
    `metadata.name` field selector to restrict its list/watch requests.
 4. Apply the configuration before starting CHA, or update it while CHA is running:
@@ -386,8 +383,8 @@ The following terms distinguish configuration from runtime state:
 
 The processing flow is:
 
-1. Watch the ConfigMap, validate its payload, and retain the latest valid rules
-   snapshot.
+1. Watch both ConfigMaps, validate their payloads, and retain the latest valid
+   merged rules snapshot.
 2. At startup, load seven days of alert and incident-mapping history from the
    metrics backend.
 3. Recover assignments supported by historical evidence, then replay observations
@@ -453,8 +450,10 @@ When incident processing is enabled:
 
 1. Select the namespace and start the ConfigMap watcher.
 2. Wait up to 30 seconds for the watcher's initial cache synchronization.
-3. Require a valid rules snapshot. Missing configuration, a missing `rules`
-   key, invalid rules, or synchronization failure causes startup to fail.
+3. Require a valid `cluster-health-analyzer-default-rules` ConfigMap, including
+   its `rules.yaml` key and nonempty `rules` list. Missing or invalid defaults
+   cause startup to fail, even if custom rules are valid. The custom ConfigMap
+   is optional; invalid custom rules are logged and startup uses valid defaults.
 4. Load history and reconstruct grouping state. A loading or initialization error
    also causes startup to fail; partially reconstructed state is not published.
 5. Start live incident processing and serve metrics.
@@ -464,16 +463,22 @@ When incident processing is enabled:
 
 ### Runtime
 
-| ConfigMap event | Result |
+This table describes an already-running process with a valid snapshot. If any
+remaining ConfigMap is invalid, that condition takes precedence over other
+changes, including deletion of the other source.
+
+| ConfigMap event/state | Result |
 |---|---|
-| Valid, changed rules | Publish a new snapshot; the processor adopts it on a subsequent processing pass. |
+| Any present source has invalid rules or is missing `rules.yaml` | Log the problem and keep the entire last valid snapshot. |
+| Valid, changed rules; all other present sources valid | Publish the merged snapshot; the processor adopts it on a subsequent pass. |
 | Metadata-only update or equivalent parsed rules | Keep the existing snapshot and matcher state. |
-| Invalid payload or missing `rules.yaml` | Log the problem and keep the last valid snapshot. |
-| ConfigMap deletion | Keep the last valid snapshot; deletion does not disable incidents. |
-| ConfigMap recreated with valid rules | Resume accepting valid updates. |
+| Custom ConfigMap deleted; defaults valid | Publish defaults only, removing custom overrides and additions. |
+| Defaults ConfigMap deleted; custom valid | Publish custom rules only at runtime. A restart still fails without valid defaults. |
+| No source yields rules, including deletion of the last source | Keep the last valid snapshot; deletion is not an incident-disable command. |
+| ConfigMap recreated with valid rules; other present sources valid | Resume normal merging and adoption. |
 
 The last valid snapshot is held in memory, not persisted as a backup. After a
-restart, a valid ConfigMap is required again even if the previous process kept
+restart, valid defaults are required again even if the previous process kept
 working through an invalid update or deletion.
 
 ConfigMap observation and processor adoption are separate events: the watcher log
@@ -765,8 +770,14 @@ rules. After changing to node-only rules, with observations inside the window:
 The live reload path currently:
 
 1. Reads the latest valid rules snapshot before loading the next live alert batch.
-2. Creates a replacement collection containing the new rules and matchers generated
-   from the most recently processed firing alerts, with their existing incident IDs.
+   Adoption waits until at least one live batch has recorded assignments, to
+   protect identities recovered during initialization. A successful empty batch
+   counts: the next nonempty batch can immediately use updated rules.
+2. Creates a replacement collection from the most recently processed firing
+   alerts. It records exact-label forced assignments to preserve their incident
+   IDs, even when new rules exclude them or require labels they lack. It also
+   regenerates matchers under the new rules, reusing equivalent selectors within
+   each incident and strategy.
 3. Swaps in the completed collection. Preparation errors leave the old collection
    intact; a pass never combines new rules with old-rule matchers.
 
@@ -778,12 +789,19 @@ preservation guarantee**:
   may receive a new incident ID.
 - **Reset timing:** new matcher references use the reload time, not the original
   observation times.
-- **Matcher-dependent identity:** there is no independent live assignment lookup.
-  Missing required labels or competing matchers can prevent reuse of an old ID.
+- **Bounded forced assignments:** exact-label assignment lookup precedes rule
+  evaluation. Continuous observations extend the assignment's covered interval;
+  changed labels or gaps beyond the recovery tolerance can stop that protection.
+  An assignment is independent of eligibility under the new matchers, but it is
+  not a permanent identity record for every resolved alert.
+- **Known temporal timeline defect:** forced-assignment observations update the
+  synthetic root, not necessarily the registered time-only matchers. A preserved
+  ID or continuously firing alert therefore does not prove those windows advance.
+  This defect remains outside the changes described here; inspect matcher
+  `reference_time` separately when testing temporal joining.
 
-These are implementation gaps, not configuration options. Full preservation needs
-identity independent of matching and sufficient observations within the history
-horizon. See `recordAssignments` and `adoptRules` in
+These are implementation limits, not configuration options. See
+`recordAssignments` and `adoptRules` in
 [processor.go](../pkg/processor/processor.go), and the reload tests in
 [processor_test.go](../pkg/processor/processor_test.go).
 
@@ -805,8 +823,9 @@ firing alerts, the replacement collection receives:
 - the label selectors the **new** rules produce for those firing alerts,
   anchored to the incident's existing ID — so alerts that were already firing
   keep their incident even when the new rules would group them elsewhere;
-- one **temporal matcher** for each `match: {}` strategy, with its time
-  reference reset to the reload time and no label selectors; and
+- one **temporal matcher** for each eligible `match: {}` strategy, with its
+  reference reset to the reload time and no label selectors; priority claiming
+  can suppress lower-priority strategies and Watchdog incidents receive none; and
 - per-alert forced assignments for the firing alerts themselves, matching
   their complete labels exactly.
 
@@ -822,10 +841,10 @@ of its reference time. After a reload this has a consequence worth knowing:
 > **An alert that resolves before a rule change and re-fires after it can
 > rejoin its old incident through the regenerated temporal window, even
 > though the new rules would assign it to a different incident.** The same
-> window can also absorb new, unrelated alerts. This holds as long as the
-> incident keeps firing alerts, because each observation extends the
-> reference time; once every alert resolves, the window expires after
-> `within` from the last observation.
+> window can also absorb new, unrelated alerts while its reference remains
+> within `within` of the incoming observation. Incident activity alone does not
+> establish that this particular matcher's reference is advancing; see the
+> [reload limits](#reload-implementation-and-limits).
 
 #### Example 1: re-firing alert rejoining its old incident
 
@@ -890,8 +909,9 @@ Continuing from Example 1, suppose alert D (`node=worker-3`, no relation to
 ID-1) starts firing at 11:38. If no other candidate outranks ID-1's temporal
 matcher, D joins ID-1. With only the rules above, D has no `by-node` matcher
 to claim it (no incident for `worker-3` exists yet), so the temporal matcher
-of whichever incident has the most recent reference wins, and ID-1 — still
-extended by B's firing — is a strong candidate.
+of the incident with the nearest eligible reference wins (with ties depending
+on iteration order). ID-1's regenerated 11:30 reference is still eligible at
+11:38; B's preserved assignment alone does not advance that temporal reference.
 
 This is the same temporal-joining behavior a fresh incident exhibits in
 normal processing; the reload only re-anchors an existing incident's window
@@ -899,17 +919,17 @@ under rules that no longer define that grouping.
 
 #### Example 3: natural expiry of the window
 
-The absorbing window is not permanent. It survives only while the incident
-keeps firing alerts, because each observation moves the reference time
-forward. Once **all** of an incident's alerts resolve, the reference stops
-moving and the window expires `within` after the last observation:
+The absorbing window is not permanent. It expires `within` after that
+matcher's reference time unless eligible updates advance the reference. It can
+expire while an incident remains active through other matchers or forced IDs.
 
-1. ID-1's last alert B resolves at 14:00. The temporal matcher's reference
-   stops at 14:00 (its last update).
+1. Suppose ID-1's temporal matcher was last updated to reference 14:00 and
+   receives no further updates. Confirm this reference rather than inferring it
+   from when the last alert resolved.
 2. With `within: 15m`, any alert starting after 14:15 can no longer join
    ID-1 through that matcher.
-3. If A re-fires at 15:00, no temporal matcher captures it; the new rules
-   apply and A joins ID-2, as intended.
+3. If A re-fires at 15:00, it cannot use that temporal window. Normal candidate
+   selection applies unless an exact-label forced assignment still covers A.
 
 Note that matcher state is retained in memory beyond the matching window
 (see [retention and pruning](#retention-and-pruning)); retention keeps the
@@ -1077,8 +1097,10 @@ covered or that cluster-level verification has passed:
 | Parsing, exclusions, priority, windows, shared exact timelines | `TestParseRuleValidation`, `TestExcludedAlertsCannotMatchExistingFuzzyMatcher`, `TestRulePriorityPrecedesStrategyOrder`, `TestRuleWindowConfiguration`, `TestRuleWindowMaximum`, `TestExactFallbackKeepsLatestObservation` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 | Priority claiming the whole grouping | `TestRulePriorityClaimsNewAlertsOverLowerPriorityMatchers` in [processor_test.go](../pkg/processor/processor_test.go) |
 | Mandatory labels and batch grouping | `TestAllOfRequiresEveryLabel`, `TestRulesOverrideInitialBatchGrouping` in [rules_test.go](../pkg/processor/rules_test.go); `TestWatchdogSafeguardSeparatesUnmatchedAlerts` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
-| Last-valid configuration and namespace selection | `TestRulesWatcherStartRequiresValidRules`, `TestRulesWatcherRebuildInvalidatesChangedDefinitions`, `TestRulesWatcherObservesUpdatesAndDeletion`, `TestRulesNamespacePrecedence` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
-| Reload and historical identity | `TestProcessorReloadsMatchersOnRuleChange`, `TestProcessorFailedReloadDoesNotPublishPartialState`, `TestRestartAfterRuleChangePreservesAssignments`, `TestHistoricalAssignmentCorrelation` in [processor_test.go](../pkg/processor/processor_test.go) |
+| Last-valid configuration and namespace selection | `TestRulesWatcherStartRequiresValidRules`, `TestRulesWatcherRebuildInvalidatesChangedDefinitions`, `TestRulesWatcherObservesUpdatesAndDeletion`, `TestRulesWatcherKeepsSnapshotOnFractionalPriority`, `TestRulesNamespacePrecedence` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
+| YAML priority scalars and matcher reuse | `TestParseRulesConfigPriority`, `TestLabelMatcherReuseAcrossBatches` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
+| Reload and historical identity | `TestProcessorReloadsMatchersOnRuleChange`, `TestProcessorReloadAfterEmptyPoll`, `TestAdoptRulesDeduplicatesLabelMatchers`, `TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved`, `TestProcessorFailedReloadDoesNotPublishPartialState`, `TestRestartAfterRuleChangePreservesAssignments`, `TestHistoricalAssignmentCorrelation` in [processor_test.go](../pkg/processor/processor_test.go) |
+| Dedicated-cluster reload and restoration | [rules_reload_test.go](../test/integration/tests/rules_reload_test.go); new-alert adoption probe plus independent ConfigMap restoration; see [integration setup](../test/integration/README.md#rules-reload-lifecycle) |
 | Startup failure without rules | `TestStartServerFailsBeforeServingWithoutRules` in [server_test.go](../pkg/server/server_test.go) |
 | Strategy-aware pruning | `TestPruningRespectsStrategyReference` in [rules_test.go](../pkg/processor/rules_test.go), `TestMatcherRetentionUsesStrategyReference` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 
@@ -1098,10 +1120,13 @@ injection API. Then:
    and resolve another. Confirm metrics continue refreshing under V1.
 3. Apply valid V2 with observably different grouping. Verify new unassigned alerts
    use V2, and check existing IDs against the preservation limits above.
-4. Delete the ConfigMap. Introduce and resolve alerts again; processing should
-   continue with V2.
-5. Recreate the ConfigMap with valid V3. Verify new assignments demonstrate V3
-   adoption rather than continued use of V2.
+4. Delete only the custom ConfigMap while defaults remain valid. Introduce and
+   resolve alerts again; new assignments should demonstrate defaults-only
+   behavior, not V2. Existing forced assignments can retain their IDs.
+5. Recreate the custom ConfigMap with valid V3. Verify new assignments demonstrate
+   V3 adoption rather than continued use of defaults. Other deletion cases follow
+   the [runtime table](#runtime); do not delete operator-owned defaults on a shared
+   cluster.
 6. Test a metadata-only update: it should not reset matcher state.
 7. Restart with valid rules and populated history, including a restart after a
    rule change. Check IDs, not only group counts. Separately test missing or
