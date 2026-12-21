@@ -707,7 +707,7 @@ func TestDefaultRulesSelectionLegacyEquivalence(t *testing.T) {
 					previous.AddGroup(group)
 				}
 			}
-			got, want := current.bestMatch(target), previous.bestMatch(target)
+			got, want := current.bestMatch(target, ""), previous.bestMatch(target)
 			if test.want == "" {
 				require.Nil(t, want)
 				require.Nil(t, got)
@@ -818,5 +818,5 @@ func TestAllOfRequiresEveryLabel(t *testing.T) {
 	require.NoError(t, err)
 	gc.ProcessIntervalsBatch([]Interval{{Metric: model.LabelSet{"alertname": "A", "namespace": "ns", "node": "n1"}, Start: start, End: start}})
 	target := Interval{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start.Add(time.Hour), End: start.Add(time.Hour)}
-	require.Nil(t, gc.bestMatch(target))
+	require.Nil(t, gc.bestMatch(target, ""))
 }

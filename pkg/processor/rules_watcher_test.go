@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,9 +43,10 @@ func testRulesWatcher(t *testing.T, objects ...runtime.Object) (*RulesWatcher, *
 
 func TestRulesWatcherStartRequiresValidRules(t *testing.T) {
 	for name, rulesYAML := range map[string]string{
-		"missing": "",
-		"invalid": testRulesYAML("invalid", "  - match:\n      exact: true\n      allOf: [node]\n    within: 24h\n    from: end\n"),
-		"valid":   testRulesYAML("custom", testNodeStrategy),
+		"missing":         "",
+		"duplicate names": testRulesYAML("same", testNodeStrategy) + "- name: same\n  strategies:\n" + testNodeStrategy,
+		"invalid":         testRulesYAML("invalid", "  - match:\n      exact: true\n      allOf: [node]\n    within: 24h\n    from: end\n"),
+		"valid":           testRulesYAML("custom", testNodeStrategy),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var objects []runtime.Object
@@ -249,6 +251,28 @@ func TestRulesWatcherKeepsSnapshotOnFractionalPriority(t *testing.T) {
 	require.NotSame(t, valid, updated)
 	require.EqualValues(t, 40, updated.rules[1].Priority, "a subsequent valid update must still be adopted")
 	require.EqualValues(t, 50, valid.rules[1].Priority, "the previous snapshot remains immutable")
+}
+
+func TestRulesWatcherKeepsSnapshotOnDuplicateNames(t *testing.T) {
+	for _, name := range watchedConfigMaps() {
+		t.Run(name, func(t *testing.T) {
+			watcher, _ := testRulesWatcher(t)
+			defaults := watcher.informers[DefaultRulesConfigMapName].GetStore()
+			require.NoError(t, defaults.Add(testDefaultRulesConfigMap(t, testRulesYAML("shared", testNodeStrategy))))
+			custom := watcher.informers[CustomRulesConfigMapName].GetStore()
+			require.NoError(t, custom.Add(testConfigMap(t, CustomRulesConfigMapName,
+				testRulesYAML("shared", "  - match:\n      allOf: [namespace]\n    within: 24h\n    from: start\n"))))
+			watcher.rebuild()
+			valid := watcher.GetSnapshot()
+			require.Len(t, valid.rules, 1, "custom rules may still override a same-named default")
+			require.Equal(t, []model.LabelName{"namespace"}, valid.rules[0].Strategies[0].Keys)
+
+			duplicate := testRulesYAML("shared", testNodeStrategy) + "- name: shared\n  strategies:\n" + testNodeStrategy
+			require.NoError(t, watcher.informers[name].GetStore().Update(testConfigMap(t, name, duplicate)))
+			watcher.rebuild()
+			require.Same(t, valid, watcher.GetSnapshot(), "duplicate names within either source must retain the whole valid snapshot")
+		})
+	}
 }
 
 func TestRulesWatcherStartRequiresDefaultRules(t *testing.T) {

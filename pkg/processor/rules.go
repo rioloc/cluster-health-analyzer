@@ -73,6 +73,10 @@ func (s *parsedStrategy) allows(labels model.LabelSet) bool {
 	return true
 }
 
+func (s *parsedStrategy) exactTimelineKey() string {
+	return s.From + fmt.Sprint(s.Excluded)
+}
+
 type parsedRule struct {
 	Name       string
 	Priority   int32
@@ -96,6 +100,7 @@ func parseRule(name string, spec IncidentRuleSpec) (*parsedRule, error) {
 	}
 
 	rule := &parsedRule{Name: name, Priority: spec.Priority}
+	exactRetention := make(map[string]time.Duration)
 	for i, strategy := range spec.Strategies {
 		if strategy.Match == nil {
 			return nil, fmt.Errorf("strategy %d: match is required", i)
@@ -161,7 +166,17 @@ func parseRule(name string, spec IncidentRuleSpec) (*parsedRule, error) {
 			}
 			parsed.Excluded = append(parsed.Excluded, common.LabelsSubsetMatcher{Labels: labels})
 		}
+		if parsed.operator == "exact" {
+			key := parsed.exactTimelineKey()
+			exactRetention[key] = max(exactRetention[key], parsed.Retention)
+		}
 		rule.Strategies = append(rule.Strategies, parsed)
+	}
+	// Exact alternatives must survive together so fallback hits restore recent precedence.
+	for _, strategy := range rule.Strategies {
+		if strategy.operator == "exact" {
+			strategy.Retention = exactRetention[strategy.exactTimelineKey()]
+		}
 	}
 	return rule, nil
 }
@@ -194,7 +209,12 @@ func parseRulesConfig(data []byte) ([]*parsedRule, error) {
 		return nil, fmt.Errorf("invalid rules config: at least one rule is required")
 	}
 	rules := make([]*parsedRule, 0, len(config.Rules))
+	names := make(map[string]bool, len(config.Rules))
 	for i, entry := range config.Rules {
+		if names[entry.Name] {
+			return nil, fmt.Errorf("invalid rule %d: duplicate name %q", i, entry.Name)
+		}
+		names[entry.Name] = true
 		var priority int32
 		if entry.Priority.Kind != 0 {
 			// Decoding directly into int32 silently truncates YAML floats.
@@ -358,7 +378,7 @@ func (rules *RulesSnapshot) alertGroupMatchers(interval Interval) []*GroupMatche
 			for _, selector := range labels {
 				timeline := &matcherTimeline{Start: interval.Start, Modified: interval.Start, End: interval.End}
 				if strategy.operator == "exact" {
-					key := strategy.From + fmt.Sprint(strategy.Excluded)
+					key := strategy.exactTimelineKey()
 					if previous := exactTimelines[key]; previous != nil {
 						timeline = previous
 					} else {

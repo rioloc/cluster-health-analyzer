@@ -227,8 +227,12 @@ func (gc *GroupsCollection) AddGroup(g *GroupMatcher) {
 }
 
 func (gc *GroupsCollection) ProcessIntervalsBatch(intervals []Interval) []GroupedInterval {
+	return gc.processIntervalsBatch(intervals, nil)
+}
+
+func (gc *GroupsCollection) processIntervalsBatch(intervals []Interval, assignments map[string]string) []GroupedInterval {
 	slog.Info("Processing", "intervals", len(intervals), "groups", len(gc.Groups))
-	groupedIntervals, unmatched := gc.tryMatchIntervals(intervals)
+	groupedIntervals, unmatched := gc.tryMatchIntervals(intervals, assignments)
 
 	if len(unmatched) > 0 {
 		// Create new groups for the unmatched intervals.
@@ -248,6 +252,10 @@ func (gc *GroupsCollection) processHistoricalAlerts(alertsRange prom.RangeVector
 }
 
 func (gc *GroupsCollection) ProcessAlertsBatch(alerts []model.LabelSet, timestamp time.Time) []model.LabelSet {
+	return gc.processAlertsBatch(alerts, timestamp, nil)
+}
+
+func (gc *GroupsCollection) processAlertsBatch(alerts []model.LabelSet, timestamp time.Time, assignments map[string]string) []model.LabelSet {
 	modelT := model.TimeFromUnixNano(timestamp.UnixNano())
 
 	intervals := make([]Interval, 0, len(alerts))
@@ -259,7 +267,7 @@ func (gc *GroupsCollection) ProcessAlertsBatch(alerts []model.LabelSet, timestam
 		})
 	}
 
-	groupedIntervals := gc.ProcessIntervalsBatch(intervals)
+	groupedIntervals := gc.processIntervalsBatch(intervals, assignments)
 
 	ret := make([]model.LabelSet, 0, len(alerts))
 	for _, gi := range groupedIntervals {
@@ -284,17 +292,27 @@ func (gc *GroupsCollection) PruneGroups(t time.Time) {
 	})
 }
 
-func (gc *GroupsCollection) tryMatchIntervals(intervals []Interval) ([]GroupedInterval, []Interval) {
+func (gc *GroupsCollection) tryMatchIntervals(intervals []Interval, assignments map[string]string) ([]GroupedInterval, []Interval) {
 	var ret []GroupedInterval
 	var unmatched []Interval
 	for _, i := range intervals {
+		var id string
+		if assignments != nil {
+			id = assignments[i.Metric.String()]
+		}
 		var matchedGroup *GroupMatcher
-		if root := gc.forcedAssignment(i); root != nil {
-			// A recovered historical assignment is immutable: it takes
-			// precedence over rule evaluation.
+		if root := gc.forcedAssignment(i, id); root != nil {
+			// Recovered history takes precedence over rules, not a newer live assignment.
 			matchedGroup = root
 		} else {
-			matchedGroup = gc.bestMatch(i)
+			// Keep the identity, but update a real eligible matcher when one exists.
+			matchedGroup = gc.bestMatch(i, id)
+			if matchedGroup == nil && id != "" {
+				matchedGroup = &GroupMatcher{
+					GroupID: id, RootGroupID: id,
+					matcherTimeline: &matcherTimeline{Start: i.Start, Modified: i.Start, End: i.End},
+				}
+			}
 		}
 		if matchedGroup == nil {
 			unmatched = append(unmatched, i)
@@ -366,7 +384,7 @@ func (gc *GroupsCollection) addIntervalsGroups(intervals []Interval, groupMatche
 			// Rules prevail over batching: each unmatched alert is evaluated
 			// on its own, including against candidates created earlier in
 			// this batch. Batch membership alone never groups alerts.
-			iGroupMatcher = newGc.bestMatch(i)
+			iGroupMatcher = newGc.bestMatch(i, "")
 		}
 
 		if iGroupMatcher == nil {
@@ -402,8 +420,8 @@ func (gc *GroupsCollection) addIntervalsGroups(intervals []Interval, groupMatche
 	return ret
 }
 
-func (gc *GroupsCollection) bestMatch(interval Interval) *GroupMatcher {
-	matches := gc.matches(interval)
+func (gc *GroupsCollection) bestMatch(interval Interval, rootGroupID string) *GroupMatcher {
+	matches := gc.matches(interval, rootGroupID)
 	if len(matches) == 0 {
 		return nil
 	}
@@ -430,9 +448,12 @@ func (gc *GroupsCollection) bestMatch(interval Interval) *GroupMatcher {
 	return winner
 }
 
-func (gc *GroupsCollection) matches(interval Interval) []match {
+func (gc *GroupsCollection) matches(interval Interval, rootGroupID string) []match {
 	var ret []match
 	for _, g := range gc.Groups {
+		if rootGroupID != "" && g.RootGroupID != rootGroupID {
+			continue
+		}
 		if interval.Start < g.Start {
 			continue
 		}
@@ -505,19 +526,27 @@ func correlateHistoricalAssignments(alertsRange, healthMapRV prom.RangeVector) [
 // forcedAssignment returns the root matcher of the incident an alert was
 // historically assigned to, or nil when no recovered assignment covers the
 // interval.
-func (gc *GroupsCollection) forcedAssignment(i Interval) *GroupMatcher {
-	for _, a := range gc.assignments {
-		if !maps.Equal(a.labels, i.Metric) {
-			continue
+func (gc *GroupsCollection) forcedAssignment(i Interval, rootGroupID string) *GroupMatcher {
+	// Actual coverage wins over another firing episode's tolerance window.
+	for _, tolerance := range []time.Duration{0, previousIncidentsTolerance} {
+		var assignment *historicalAssignment
+		for _, a := range gc.assignments {
+			if rootGroupID != "" && a.id != rootGroupID {
+				continue
+			}
+			if !maps.Equal(a.labels, i.Metric) || i.Start < a.start.Add(-tolerance) || i.Start > a.end.Add(tolerance) {
+				continue
+			}
+			if assignment != nil && assignment.id != a.id {
+				return nil
+			}
+			assignment = a
 		}
-		if i.Start < a.start.Add(-previousIncidentsTolerance) || i.Start > a.end.Add(previousIncidentsTolerance) {
-			continue
+		if assignment != nil {
+			// Continuous observations extend only the selected assignment.
+			assignment.end = max(assignment.end, i.End)
+			return gc.forcedRoot(assignment.id, i)
 		}
-		// Extend the covered interval so a firing alert keeps its assignment
-		// beyond the initial tolerance window; it expires after the alert
-		// stops firing.
-		a.end = max(a.end, i.End)
-		return gc.forcedRoot(a.id, i)
 	}
 	return nil
 }

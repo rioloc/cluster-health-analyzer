@@ -89,8 +89,9 @@ exclusion, and time checks of the strategy used to match it.
 This complete example groups alerts by node within a 24-hour window. Alerts on
 different nodes do not group together through this configuration, even if they
 share a namespace or arrive together. Alerts without a `node` label cannot match
-this strategy; they are still processed, but may receive a new incident ID on
-each observation because there is no fallback strategy.
+this strategy; other configured strategies may apply. Unchanged firing alerts
+retain their IDs across consecutive live polls through the
+[assignment memo](#continuous-live-assignments), even without an eligible matcher.
 
 ```yaml
 apiVersion: v1
@@ -113,7 +114,7 @@ data:
 | Field | Meaning |
 |---|---|
 | `rules` | Required, nonempty list of rules. |
-| `name` | Required, nonempty rule name; also used to break priority ties. Use distinct names for predictable ordering. |
+| `name` | Required, nonempty rule name, unique within each payload; also used to break priority ties. A custom rule may replace a same-named default from the other ConfigMap. |
 | `priority` | Optional YAML integer in `[0, 100]`; defaults to `0`. Fractions, floating-point scalars (including `1.0`), strings and explicit null are rejected. Lower values take precedence. Default rules ship at `100`; custom rules below `100` take precedence, while equal priorities use the normal tie-breakers. Priority governs the whole grouping of claimed alerts, not only candidate ordering; see [priority claims the whole grouping](#priority-claims-the-whole-grouping). |
 | `strategies` | Required, nonempty ordered list. Earlier strategies take precedence within a rule. |
 | `match` | Required. Use exactly one of `exact: true`, `allOf: [keys]`, `anyOf: [keys]`, or an empty map `{}` for time-only matching. |
@@ -183,8 +184,9 @@ version supports this contract before deployment.
   rule set; ordering uses the existing `priority` and `name` tie-breakers.
 - A custom rule with the same `name` as a default rule **replaces** that
   default rule, so users can override shipped rules, not only add to them.
-- Each ConfigMap's payload is validated independently. During runtime, an
-  invalid remaining source prevents publication of a replacement snapshot.
+- Each ConfigMap's payload is validated independently, including rejection of
+  duplicate rule names within that payload. During runtime, an invalid remaining
+  source prevents publication of a replacement snapshot.
 - Creation, update and deletion all trigger a rebuild; only changed, valid,
   nonempty merged rules replace the current snapshot. See the authoritative
   [runtime lifecycle table](#runtime) for deletion and last-valid behavior.
@@ -438,8 +440,8 @@ CHA validates the entire payload before making it available to the processor.
 It never activates only the valid rules from an invalid configuration.
 Kubernetes validates the ConfigMap object, but CHA validates the embedded YAML.
 
-Validation rejects unknown fields, multiple YAML documents, missing names or
-strategies, unsupported or combined operators, empty or duplicate label keys,
+Validation rejects unknown fields, multiple YAML documents, missing or duplicate
+rule names, missing strategies, unsupported or combined operators, empty or duplicate label keys,
 invalid exclusion selectors, unsupported `from` values, and invalid durations.
 Write seven days as `168h`, not `7d`. A duration of `168h` is valid; `0h` and
 `168h1m` are not.
@@ -584,7 +586,7 @@ in four places:
 | `bestMatch` | If the winning matcher belongs to a rule with a worse (higher) priority than the claiming one, the alert is treated as unmatched: it starts a new incident under the claiming rule instead of being captured. |
 | Matcher regeneration (`addIntervalsGroups`) | An incident that a claimed alert joins only grows label doors from rules at least as important as the claiming rule, so lower-priority strategies cannot pull other alerts in behind the claim. |
 | New and forced roots (`newRootGroup`, `forcedRoot`) | The same scoping applies to time-only doors: an incident created by a claimed alert gets no temporal matcher from lower-priority rules. |
-| Rule reload (`adoptRules`) | Matchers regenerated for known assignments follow the same scoping, so a reload does not reopen lower-priority doors. |
+| Rule reload (`adoptRules`) | Each preserved member follows the same scoping. A temporal strategy eligible for any member is installed once per incident; eligibility does not depend on member order. |
 
 **Why:** this is what `priority` promises. A custom rule at `priority: 0`
 that groups by `tenant` owns the grouping of every alert carrying `tenant`:
@@ -603,6 +605,10 @@ them or attach to their incident through a lower-priority rule. Consequences:
 - With **only the default rules** nothing changes: all shipped strategies
   share `priority: 100`, so the claim never overrides a default matcher, and
   legacy time-proximity and fuzzy-namespace grouping behave exactly as before.
+
+A reload does not split mixed membership inherited from older rules. If a
+preserved incident contains both claimed and unclaimed alerts, the unclaimed
+members can still enable lower-priority matchers for that incident.
 
 Source: `claimingPriority` in [rules.go](../pkg/processor/rules.go); the
 enforcement points in [incidents.go](../pkg/processor/incidents.go) and
@@ -635,8 +641,8 @@ strategy or across rules.
 A **batch** is the set of alerts processed together in one pass. Being in the same
 batch is not a reason to share an incident. The grouping process is:
 
-1. Try each observation against existing candidates, honoring any applicable
-   recovered assignment first.
+1. Honor a current live assignment when available, then applicable recovered
+   history, before selecting among eligible rule candidates.
 2. Collect observations that did not match.
 3. Process those unmatched observations individually. Check candidates created
    earlier in this unmatched set before creating a new incident.
@@ -765,6 +771,19 @@ rules. After changing to node-only rules, with observations inside the window:
 | New C | production | worker-1 | Unassigned | May join ID-123 |
 | New D | production | worker-3 | Unassigned | New incident if no other candidate matches |
 
+### Continuous live assignments
+
+Unchanged full-label alerts retain their previous poll's incident IDs when live
+polls are no more than ten minutes apart. This includes alerts first assigned
+**after** a reload, even if another incident has equivalent or nearer matchers.
+Current assignments take precedence over conflicting older history.
+
+The memo constrains normal matching to the preserved incident; selected eligible
+matchers still refresh. It stores only the last processed poll: a missing alert
+is forgotten, and changed labels or longer gaps use ordinary matching and
+recovery instead. It is not a permanent history of resolved alerts. Recovered
+forced assignments still have the timeline limitation described below.
+
 ### Reload implementation and limits
 
 The live reload path currently:
@@ -823,9 +842,10 @@ firing alerts, the replacement collection receives:
 - the label selectors the **new** rules produce for those firing alerts,
   anchored to the incident's existing ID — so alerts that were already firing
   keep their incident even when the new rules would group them elsewhere;
-- one **temporal matcher** for each eligible `match: {}` strategy, with its
-  reference reset to the reload time and no label selectors; priority claiming
-  can suppress lower-priority strategies and Watchdog incidents receive none; and
+- one **temporal matcher** for each `match: {}` strategy eligible for at least
+  one preserved member after priority claiming, with its reference reset to the
+  reload time and no label selectors; all members are considered, equivalent
+  matchers are deduplicated, and Watchdog incidents receive none; and
 - per-alert forced assignments for the firing alerts themselves, matching
   their complete labels exactly.
 
@@ -1004,7 +1024,10 @@ Initialization proceeds as follows:
 4. Recover an assignment only when the evidence identifies exactly one incident.
 5. Replay observations in chronological order. A recovered assignment takes
    precedence over rule matching for the corresponding labels and time range.
-   Other observations use the configured rules.
+   Actual coverage of an observation's start wins over another firing episode's
+   tolerance window. If no interval covers it, the ten-minute tolerance is used
+   only when the candidates identify one incident. Conflicting IDs are not forced;
+   other observations use the configured rules.
 6. Reconcile remaining matcher IDs against historical mappings. IDs established
    by recovered assignments are exempt from this remapping.
 7. Install the completed grouping collection and resume live processing.
@@ -1061,7 +1084,11 @@ not whether an incoming alert may match it.
 Pruning removes old matchers from memory. Retention is measured from the same
 strategy-specific reference used for matching:
 
-- Exact strategies retain state for `max(120h, within)`.
+- Exact strategies retain state for at least `max(120h, within)`. Alternatives
+  sharing a timeline within one rule (same `from` and exclusions) all use the
+  longest retention among them. A `24h` exact strategy paired with a `168h` exact
+  fallback therefore survives for `168h`, so a fallback hit can restore its
+  recent-exact precedence.
 - Other strategies retain state for `max(24h, within)`.
 - State is removed only after that retention period has elapsed.
 
@@ -1100,6 +1127,9 @@ covered or that cluster-level verification has passed:
 | Last-valid configuration and namespace selection | `TestRulesWatcherStartRequiresValidRules`, `TestRulesWatcherRebuildInvalidatesChangedDefinitions`, `TestRulesWatcherObservesUpdatesAndDeletion`, `TestRulesWatcherKeepsSnapshotOnFractionalPriority`, `TestRulesNamespacePrecedence` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
 | YAML priority scalars and matcher reuse | `TestParseRulesConfigPriority`, `TestLabelMatcherReuseAcrossBatches` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 | Reload and historical identity | `TestProcessorReloadsMatchersOnRuleChange`, `TestProcessorReloadAfterEmptyPoll`, `TestAdoptRulesDeduplicatesLabelMatchers`, `TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved`, `TestProcessorFailedReloadDoesNotPublishPartialState`, `TestRestartAfterRuleChangePreservesAssignments`, `TestHistoricalAssignmentCorrelation` in [processor_test.go](../pkg/processor/processor_test.go) |
+| Poll-to-poll identity and historical interval selection | `TestProcessorPreservesNewAssignmentsAfterReload`, `TestProcessorAssignmentMemoScope`, `TestProcessorLiveAssignmentPrecedesOlderHistory`, `TestRestartPrefersActualAssignmentInterval`, `TestForcedAssignmentPrefersCoverageAndRejectsAmbiguity` in [identity_test.go](../pkg/processor/identity_test.go) |
+| Mixed-member reload and duplicate-name rejection | `TestAdoptRulesUsesAllMembersForTemporalMatchers` in [processor_test.go](../pkg/processor/processor_test.go); `TestParseRulesConfigRejectsDuplicateNames` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go); `TestRulesWatcherKeepsSnapshotOnDuplicateNames` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
+| Exact retention beyond five days | `TestExactFallbackBeyondFiveDaysRestoresRecentPrecedence`, `TestExactStrategyRetentionIsScoped` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 | Dedicated-cluster reload and restoration | [rules_reload_test.go](../test/integration/tests/rules_reload_test.go); new-alert adoption probe plus independent ConfigMap restoration; see [integration setup](../test/integration/README.md#rules-reload-lifecycle) |
 | Startup failure without rules | `TestStartServerFailsBeforeServingWithoutRules` in [server_test.go](../pkg/server/server_test.go) |
 | Strategy-aware pruning | `TestPruningRespectsStrategyReference` in [rules_test.go](../pkg/processor/rules_test.go), `TestMatcherRetentionUsesStrategyReference` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |

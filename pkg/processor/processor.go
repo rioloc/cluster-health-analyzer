@@ -48,9 +48,10 @@ type processor struct {
 	stateMu     sync.RWMutex
 	rulesSource func() *RulesSnapshot
 
-	// assignedAlerts holds the latest processed firing alerts with their
-	// group_id, so a rules change can preserve known assignments.
+	// assignedAlerts preserves continuously observed identities across polls
+	// and supplies the firing alerts used to rebuild matchers on reload.
 	assignedAlerts []model.LabelSet
+	assignedAt     time.Time
 }
 
 type ProcessorConfig struct {
@@ -215,16 +216,24 @@ func dedupHealthMaps(healthMaps []ComponentHealthMap) []ComponentHealthMap {
 }
 
 func (p *processor) assignAlertsToGroups(alerts []model.LabelSet, t time.Time) []model.LabelSet {
-	processedAlerts := p.groupsCollection.ProcessAlertsBatch(alerts, t)
+	var assignments map[string]string
+	if !t.Before(p.assignedAt) && t.Sub(p.assignedAt) <= previousIncidentsTolerance {
+		assignments = make(map[string]string, len(p.assignedAlerts))
+		for _, alert := range p.assignedAlerts {
+			labels := maps.Clone(alert)
+			delete(labels, "group_id")
+			assignments[labels.String()] = string(alert["group_id"])
+		}
+	}
+	processedAlerts := p.groupsCollection.processAlertsBatch(alerts, t, assignments)
 
 	// Prune the groups collection to remove old groups.
 	p.groupsCollection.PruneGroups(t)
 	return processedAlerts
 }
 
-// recordAssignments stores the current alert-to-incident assignments so a
-// rules change can preserve them.
-func (p *processor) recordAssignments(alerts []model.LabelSet) {
+// recordAssignments replaces the bounded memo of the last processed poll.
+func (p *processor) recordAssignments(alerts []model.LabelSet, t time.Time) {
 	recorded := make([]model.LabelSet, 0, len(alerts))
 	for _, alert := range alerts {
 		if alert["group_id"] == "" {
@@ -233,6 +242,7 @@ func (p *processor) recordAssignments(alerts []model.LabelSet) {
 		recorded = append(recorded, maps.Clone(alert))
 	}
 	p.assignedAlerts = recorded
+	p.assignedAt = t
 }
 
 // adoptRules switches to new rules without reclassifying known incidents:
@@ -282,7 +292,7 @@ func (p *processor) adoptRules(rules *RulesSnapshot, t time.Time) error {
 			RootGroupID:     id,
 			matcherTimeline: &matcherTimeline{Start: mt, Modified: mt, End: mt},
 		}
-		for i, labels := range alerts {
+		for _, labels := range alerts {
 			// Per-alert forced assignments keep each firing alert on its
 			// incident even when the new rules would group it elsewhere
 			// (for example after an exclusion is removed).
@@ -297,17 +307,13 @@ func (p *processor) adoptRules(rules *RulesSnapshot, t time.Time) error {
 					groups.AddGroup(m)
 				}
 			}
-			if i == 0 && !watchdog {
-				// One temporal matcher per incident keeps time-based joining
-				// available under the new rules, but only when no higher-
-				// priority label strategy claims the alert (same filter as
-				// newRootGroup).
-				claim, claimed := rules.claimingPriority(labels)
-				for _, m := range rules.rootGroupMatchers(interval, id) {
-					if claimed && m.strategy.Priority > claim {
-						continue
+			if !watchdog {
+				// Any eligible member may seed a temporal strategy, once per incident.
+				matchers := rules.rootGroupMatchers(interval, id)
+				for _, m := range rules.filterClaimedMatchers(labels, matchers) {
+					if groups.equivalentGroup(m) == nil {
+						groups.AddGroup(m)
 					}
-					groups.AddGroup(m)
 				}
 			}
 		}
@@ -384,7 +390,7 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 		// recorded assignments mutate together and debug snapshots read both.
 		p.stateMu.Lock()
 		alerts = p.assignAlertsToGroups(alerts, t)
-		p.recordAssignments(alerts)
+		p.recordAssignments(alerts, t)
 		p.stateMu.Unlock()
 	}
 

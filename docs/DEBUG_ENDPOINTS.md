@@ -82,9 +82,11 @@ What to look for:
   is still active through other matchers or forced assignments. Compare the
   registered matcher's reference, not just the synthetic forced root's times;
   see the [known reload limits](incident-rules-config-map.md#reload-implementation-and-limits).
-- **Pruning** — a group disappears once its retention
-  (`max(24h, within)`; `max(120h, within)` for exact) has elapsed from its
-  reference time.
+- **Pruning** — a group disappears once its reported `retention` has elapsed
+  from its reference time. The baseline is `max(24h, within)` or
+  `max(120h, within)` for exact; exact alternatives sharing a timeline retain
+  the longest lifetime among them. See
+  [retention and pruning](incident-rules-config-map.md#retention-and-pruning).
 - **Rules reload** — after a valid ConfigMap change, the same
   `root_group_id`s reappear with regenerated matchers and time references
   reset to the reload time. This is the state behind

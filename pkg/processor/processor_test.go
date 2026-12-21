@@ -586,6 +586,41 @@ func TestAdoptRulesFiltersTemporalMatchersByClaim(t *testing.T) {
 	require.NotEqual(t, id, string(got[0]["group_id"]), "unclaimed alert must not join the claimed incident")
 }
 
+func TestAdoptRulesUsesAllMembersForTemporalMatchers(t *testing.T) {
+	for _, claimedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("claimedFirst=%v", claimedFirst), func(t *testing.T) {
+			old := testRules(t, `{"strategies":[{"match":{"allOf":["namespace"]},"within":"24h","from":"start"}]}`)
+			p, poll := newPollingProcessor(t, old)
+			start := time.Date(2024, 7, 1, 0, 0, 0, 0, time.UTC)
+			claimed := model.LabelSet{"alertname": "A", "namespace": "ns", "tenant": "t1"}
+			unclaimed := model.LabelSet{"alertname": "B", "namespace": "ns"}
+			batch := []model.LabelSet{claimed, unclaimed, {"alertname": "D", "namespace": "ns"}}
+			if !claimedFirst {
+				batch[0], batch[1] = batch[1], batch[0]
+			}
+			before := poll(start, batch...)
+			require.Equal(t, before["A"], before["B"])
+			replacement := newPriorityRules(t,
+				`{"priority":0,"strategies":[{"match":{"allOf":["tenant"]},"within":"24h","from":"start"}]}`,
+				`{"priority":100,"strategies":[{"match":{},"within":"15m","from":"start"}]}`)
+			p.rulesSource = func() *RulesSnapshot { return replacement }
+			got := poll(start.Add(time.Minute), append(batch, model.LabelSet{"alertname": "C", "namespace": "other"})...)
+			require.Equal(t, before["A"], got["A"])
+			require.Equal(t, before["B"], got["B"])
+			require.Equal(t, before["D"], got["D"])
+			require.Equal(t, before["B"], got["C"], "B enables temporal joining regardless of member order")
+			temporal := 0
+			for _, g := range p.groupsCollection.Groups {
+				if g.strategy.operator == "" {
+					temporal++
+					require.Equal(t, string(before["B"]), g.RootGroupID)
+				}
+			}
+			require.Equal(t, 1, temporal, "each eligible temporal strategy is installed only once per incident")
+		})
+	}
+}
+
 // The Watchdog safeguard holds through the batch following a rules reload:
 // adoptRules registers the recovered root, and the lazy materialization in
 // forcedRoot must not add temporal matchers to the Watchdog incident.

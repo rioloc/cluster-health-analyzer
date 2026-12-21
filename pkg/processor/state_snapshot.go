@@ -4,8 +4,6 @@ import (
 	"time"
 
 	"github.com/prometheus/common/model"
-
-	"github.com/openshift/cluster-health-analyzer/pkg/common"
 )
 
 // MatcherState is a JSON-serializable deep copy of the matcher state held in
@@ -127,16 +125,9 @@ func groupState(g *GroupMatcher) MatcherGroupState {
 		}
 	}
 	for _, m := range g.Matchers {
-		ret.Selectors = append(ret.Selectors, labelsToStrings(labelsOf(m)))
+		ret.Selectors = append(ret.Selectors, labelsToStrings(m.Labels))
 	}
 	return ret
-}
-
-func labelsOf(m common.LabelsMatcher) model.LabelSet {
-	if s, ok := m.(common.LabelsSubsetMatcher); ok {
-		return s.Labels
-	}
-	return nil
 }
 
 func labelsToStrings(labels model.LabelSet) map[string]string {

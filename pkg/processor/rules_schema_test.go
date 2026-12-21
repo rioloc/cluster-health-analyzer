@@ -87,6 +87,18 @@ func TestParseRulesConfigPriority(t *testing.T) {
 	require.Zero(t, rules[0].Priority, "omitted priority defaults to zero")
 }
 
+func TestParseRulesConfigRejectsDuplicateNames(t *testing.T) {
+	for _, priorities := range [][2]int{{0, 100}, {100, 0}, {0, 0}} {
+		t.Run(fmt.Sprint(priorities), func(t *testing.T) {
+			payload := fmt.Sprintf("rules:\n- name: same\n  priority: %d\n  strategies:\n%s- name: same\n  priority: %d\n  strategies:\n%s",
+				priorities[0], testNodeStrategy, priorities[1], testNodeStrategy)
+			rules, err := parseRulesConfig([]byte(payload))
+			require.ErrorContains(t, err, `duplicate name "same"`)
+			require.Nil(t, rules, "invalid payloads must not return partial rules")
+		})
+	}
+}
+
 func TestLabelMatcherReuseAcrossBatches(t *testing.T) {
 	for _, from := range []string{"start", "end"} {
 		t.Run(from, func(t *testing.T) {
@@ -199,7 +211,7 @@ func TestExcludedAlertsCannotMatchExistingFuzzyMatcher(t *testing.T) {
 	}
 	for _, name := range []model.LabelValue{"Watchdog", "AlertmanagerReceiversNotConfigured"} {
 		interval := Interval{Metric: model.LabelSet{"alertname": name, "namespace": "openshift-monitoring"}, Start: start.Add(time.Hour), End: start.Add(time.Hour)}
-		require.Empty(t, gc.matches(interval))
+		require.Empty(t, gc.matches(interval, ""))
 		for _, matcher := range gc.rules.alertGroupMatchers(interval) {
 			require.NotEqual(t, "anyOf", matcher.strategy.operator)
 		}
@@ -229,11 +241,11 @@ func TestRuleWindowConfiguration(t *testing.T) {
 			start := model.TimeFromUnixNano(time.Date(2024, 7, 1, 0, 0, 0, 0, time.UTC).UnixNano())
 			gc.ProcessIntervalsBatch([]Interval{{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start, End: start}})
 			target := Interval{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start.Add(48 * time.Hour), End: start.Add(48 * time.Hour)}
-			require.NotNil(t, gc.bestMatch(target))
+			require.NotNil(t, gc.bestMatch(target, ""))
 			gc.PruneGroups(target.Start.Time())
-			require.NotNil(t, gc.bestMatch(target))
+			require.NotNil(t, gc.bestMatch(target, ""))
 			target.Start = target.Start.Add(time.Millisecond)
-			require.Nil(t, gc.bestMatch(target))
+			require.Nil(t, gc.bestMatch(target, ""))
 			expires := start.Add(rules.rules[0].Strategies[0].Retention)
 			gc.PruneGroups(expires.Time())
 			require.NotEmpty(t, gc.Groups)
@@ -325,7 +337,7 @@ func TestStrategyOrderOverridesOperatorCategories(t *testing.T) {
 	for _, matcher := range gc.rules.alertGroupMatchers(Interval{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start, End: start}) {
 		gc.AddGroup(matcher)
 	}
-	matched := gc.bestMatch(Interval{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start.Add(time.Hour)})
+	matched := gc.bestMatch(Interval{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start.Add(time.Hour)}, "")
 	require.NotNil(t, matched)
 	require.Equal(t, "anyOf", matched.strategy.operator)
 }
@@ -352,7 +364,7 @@ func TestRulePriorityPrecedesStrategyOrder(t *testing.T) {
 			for _, matcher := range gc.rules.rootGroupMatchers(interval, "root") {
 				gc.AddGroup(matcher)
 			}
-			matched := gc.bestMatch(interval)
+			matched := gc.bestMatch(interval, "")
 			require.NotNil(t, matched)
 			require.Equal(t, "a-preferred", matched.strategy.RuleName)
 		})
@@ -368,7 +380,7 @@ func TestExactFallbackKeepsLatestObservation(t *testing.T) {
 	gc.ProcessIntervalsBatch([]Interval{interval})
 	interval.Start, interval.End = start.Add(100*time.Hour), start.Add(100*time.Hour)
 	gc.PruneGroups(interval.Start.Time())
-	matched := gc.bestMatch(interval)
+	matched := gc.bestMatch(interval, "")
 	require.NotNil(t, matched)
 	require.Equal(t, 4, matched.strategy.Order)
 	require.Equal(t, first, matched.RootGroupID)
@@ -403,10 +415,66 @@ func TestExactFallbackRestoresRecentPrecedenceAfterPruning(t *testing.T) {
 		gc.AddGroup(matcher)
 	}
 	interval.Start, interval.End = start.Add(31*time.Hour), start.Add(31*time.Hour)
-	matched := gc.bestMatch(interval)
+	matched := gc.bestMatch(interval, "")
 	require.NotNil(t, matched)
 	require.Equal(t, originalID, matched.RootGroupID)
 	require.Equal(t, 0, matched.strategy.Order)
+}
+
+func TestExactFallbackBeyondFiveDaysRestoresRecentPrecedence(t *testing.T) {
+	for _, fallback := range []string{"120h", "168h"} {
+		t.Run(fallback, func(t *testing.T) {
+			rules := testRules(t, `{"strategies":[{"match":{"exact":true},"within":"24h","from":"end"},{"match":{"anyOf":["namespace"]},"within":"24h","from":"start"},{"match":{"exact":true},"within":"`+fallback+`","from":"end"}]}`)
+			gc, err := NewGroupsCollection(rules)
+			require.NoError(t, err)
+			start := time.Date(2024, 7, 1, 0, 0, 0, 0, time.UTC)
+			observe := func(name string, at time.Time) model.LabelValue {
+				got := gc.ProcessAlertsBatch([]model.LabelSet{{"alertname": model.LabelValue(name), "namespace": "ns"}}, at)
+				return got[0]["group_id"]
+			}
+			id := observe("A", start)
+			age := 119 * time.Hour
+			if fallback == "168h" {
+				age = 121 * time.Hour
+			}
+			gc.PruneGroups(start.Add(age))
+			require.Len(t, gc.Groups, 2, "both exact alternatives must survive while fuzzy matching expires")
+			require.Equal(t, id, observe("A", start.Add(age+time.Minute)), "the long fallback must recover A")
+			require.NotEqual(t, id, observe("B", start.Add(age+2*time.Minute)))
+			require.Equal(t, id, observe("A", start.Add(age+3*time.Minute)), "A's recent exact matcher must outrank B's namespace matcher")
+		})
+	}
+}
+
+func TestExactStrategyRetentionIsScoped(t *testing.T) {
+	rules := testRules(t, `{"strategies":[
+		{"match":{"exact":true},"within":"24h","from":"end"},
+		{"match":{"exact":true},"within":"168h","from":"end"},
+		{"match":{"exact":true},"within":"24h","from":"start"},
+		{"match":{"exact":true},"within":"24h","from":"end","excludeAlerts":[{"alertname":"Excluded"}]},
+		{"match":{"allOf":["namespace"]},"within":"24h","from":"end"}
+	]}`)
+	for i, hours := range []time.Duration{168, 168, 120, 120, 24} {
+		require.Equal(t, hours*time.Hour, rules.rules[0].Strategies[i].Retention)
+	}
+	gc, err := NewGroupsCollection(rules)
+	require.NoError(t, err)
+	start := model.Time(1_000_000)
+	gc.ProcessIntervalsBatch([]Interval{{Metric: model.LabelSet{"alertname": "A", "namespace": "ns"}, Start: start, End: start}})
+	require.Len(t, gc.Groups, 5)
+	require.Same(t, gc.Groups[0].matcherTimeline, gc.Groups[1].matcherTimeline)
+	gc.PruneGroups(start.Add(121 * time.Hour).Time())
+	require.Len(t, gc.Groups, 2, "other references, exclusions and operators retain their own lifetimes")
+	gc.PruneGroups(start.Add(168 * time.Hour).Time())
+	require.Len(t, gc.Groups, 2, "retention is inclusive")
+	gc.PruneGroups(start.Add(168*time.Hour + time.Millisecond).Time())
+	require.Empty(t, gc.Groups)
+
+	separateRules := newPriorityRules(t,
+		`{"strategies":[{"match":{"exact":true},"within":"24h","from":"end"}]}`,
+		`{"strategies":[{"match":{"exact":true},"within":"168h","from":"end"}]}`)
+	require.Equal(t, 120*time.Hour, separateRules.rules[0].Strategies[0].Retention, "different rules must not share retention")
+	require.Equal(t, 168*time.Hour, separateRules.rules[1].Strategies[0].Retention)
 }
 
 func TestRuleWindowMaximum(t *testing.T) {
