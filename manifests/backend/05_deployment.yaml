@@ -20,7 +20,7 @@ spec:
       automountServiceAccountToken: true
       containers:
       - name: cluster-health-analyzer
-        image: "quay.io/rh-ee-criolo/cluster-health-analyzer:id2.0"
+        image: "quay.io/openshiftanalytics/cluster-health-analyzer:latest"
         imagePullPolicy: Always
         args:
           - serve
