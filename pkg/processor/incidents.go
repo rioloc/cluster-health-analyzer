@@ -220,6 +220,9 @@ type GroupsCollection struct {
 	// incident without the relabeling shield). Entries exempt an incident
 	// from UUID relabeling in UpdateGroupUUIDs.
 	forcedRoots map[string]*GroupMatcher
+
+	// Only historical replay may seed missing temporal strategies on cached roots.
+	replayingHistory bool
 }
 
 func (gc *GroupsCollection) AddGroup(g *GroupMatcher) {
@@ -244,6 +247,8 @@ func (gc *GroupsCollection) processIntervalsBatch(intervals []Interval, assignme
 }
 
 func (gc *GroupsCollection) processHistoricalAlerts(alertsRange prom.RangeVector) {
+	gc.replayingHistory = true
+	defer func() { gc.replayingHistory = false }()
 	changes := MetricsChanges(alertsRange)
 
 	for _, change := range changes {
@@ -555,25 +560,34 @@ func (gc *GroupsCollection) forcedAssignment(i Interval, rootGroupID string) *Gr
 // the input, not the operation, and collides with the forcedRoots field. The
 // method is a cache lookup + lazy root creation + temporal matcher addition.
 // forcedRoot returns the shared root matcher for a recovered incident ID,
-// creating it on first use. The Watchdog safeguard applies here too: a
-// recovered Watchdog incident gets no temporal matchers, same as
-// newRootGroup for fresh incidents.
+// creating it on first use. During replay, later members may seed temporal
+// strategies that the first member's priority claim prevented. Live lookups
+// only reuse the root, so they cannot reset windows or recreate pruned matchers.
 func (gc *GroupsCollection) forcedRoot(id string, i Interval) *GroupMatcher {
-	if root, ok := gc.forcedRoots[id]; ok {
+	root := gc.forcedRoots[id]
+	if root != nil && !gc.replayingHistory {
 		return root
 	}
-	if gc.forcedRoots == nil {
-		gc.forcedRoots = make(map[string]*GroupMatcher)
+	if root == nil {
+		if gc.forcedRoots == nil {
+			gc.forcedRoots = make(map[string]*GroupMatcher)
+		}
+		root = &GroupMatcher{
+			GroupID:         id,
+			RootGroupID:     id,
+			matcherTimeline: &matcherTimeline{Start: i.Start, Modified: i.Start, End: i.End},
+		}
+		gc.forcedRoots[id] = root
 	}
-	root := &GroupMatcher{
-		GroupID:         id,
-		RootGroupID:     id,
-		matcherTimeline: &matcherTimeline{Start: i.Start, Modified: i.Start, End: i.End},
+	// Like reload, suppress temporal matchers for the whole Watchdog incident.
+	if watchdogAlert(i) || slices.ContainsFunc(gc.assignments, func(a *historicalAssignment) bool {
+		return a.id == id && watchdogAlert(Interval{Metric: a.labels})
+	}) {
+		return root
 	}
-	gc.forcedRoots[id] = root
-	if !watchdogAlert(i) {
-		matchers := gc.rules.rootGroupMatchers(i, id)
-		for _, m := range gc.rules.filterClaimedMatchers(i.Metric, matchers) {
+	matchers := gc.rules.rootGroupMatchers(i, id)
+	for _, m := range gc.rules.filterClaimedMatchers(i.Metric, matchers) {
+		if gc.equivalentGroup(m) == nil {
 			gc.AddGroup(m)
 		}
 	}

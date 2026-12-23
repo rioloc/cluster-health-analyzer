@@ -585,8 +585,8 @@ in four places:
 |---|---|
 | `bestMatch` | If the winning matcher belongs to a rule with a worse (higher) priority than the claiming one, the alert is treated as unmatched: it starts a new incident under the claiming rule instead of being captured. |
 | Matcher regeneration (`addIntervalsGroups`) | An incident that a claimed alert joins only grows label doors from rules at least as important as the claiming rule, so lower-priority strategies cannot pull other alerts in behind the claim. |
-| New and forced roots (`newRootGroup`, `forcedRoot`) | The same scoping applies to time-only doors: an incident created by a claimed alert gets no temporal matcher from lower-priority rules. |
-| Rule reload (`adoptRules`) | Each preserved member follows the same scoping. A temporal strategy eligible for any member is installed once per incident; eligibility does not depend on member order. |
+| New roots (`newRootGroup`) | The same scoping applies to time-only doors: an incident created by a claimed alert gets no temporal matcher from lower-priority rules. |
+| Rule reload and historical recovery (`adoptRules`, `forcedRoot`) | Each preserved member follows the same scoping. A temporal strategy eligible for any member is installed once per incident, unless a preserved member is Watchdog; eligibility does not depend on member order. |
 
 **Why:** this is what `priority` promises. A custom rule at `priority: 0`
 that groups by `tenant` owns the grouping of every alert carrying `tenant`:
@@ -606,9 +606,9 @@ them or attach to their incident through a lower-priority rule. Consequences:
   share `priority: 100`, so the claim never overrides a default matcher, and
   legacy time-proximity and fuzzy-namespace grouping behave exactly as before.
 
-A reload does not split mixed membership inherited from older rules. If a
-preserved incident contains both claimed and unclaimed alerts, the unclaimed
-members can still enable lower-priority matchers for that incident.
+Neither reload nor restart splits known mixed membership inherited from older
+rules. If a preserved incident contains both claimed and unclaimed alerts, the
+unclaimed members can still enable lower-priority matchers for that incident.
 
 Source: `claimingPriority` in [rules.go](../pkg/processor/rules.go); the
 enforcement points in [incidents.go](../pkg/processor/incidents.go) and
@@ -736,10 +736,10 @@ for the earlier behavior.
 - **Existing matchers are unaffected.** Watchdog can join an existing incident
   through a temporal matcher if eligible. The safeguard neither deletes that
   matcher nor guarantees that Watchdog is isolated.
-- **Rule reload and historical recovery are separate paths.** They can create
-  temporal matchers for incidents containing Watchdog without running this check.
-  The safeguard above applies to creating incidents from unmatched alerts, not
-  every way CHA rebuilds its state.
+- **Rule reload and historical recovery protect preserved Watchdog incidents.**
+  They skip temporal matchers for an incident if any preserved member is Watchdog,
+  regardless of member order. During recovery this relies on the recovered
+  assignments; it cannot protect membership that history does not establish.
 - **Label exclusions are a different mechanism.** The defaults use `excludeAlerts`
   to keep Watchdog and `AlertmanagerReceiversNotConfigured` out of the
   `anyOf: [alertname, namespace]` strategy. Before rules, those exclusions were
@@ -1032,6 +1032,15 @@ Initialization proceeds as follows:
    by recovered assignments are exempt from this remapping.
 7. Install the completed grouping collection and resume live processing.
 
+During replay, each recovered member can add a missing eligible temporal matcher,
+not only the member that first creates the incident's root. Equivalent matchers
+are reused without resetting their references. A new matcher's times come from
+its first eligible historical observation, not the restart time; no future
+member's matcher is installed before that member is replayed. Live root lookups
+do not repeat this seeding or recreate pruned temporal matchers. This aligns
+matcher eligibility with reload without changing the
+[known forced-assignment timeline limitation](#reload-implementation-and-limits).
+
 Source: `InitGroupsCollection` in [processor.go](../pkg/processor/processor.go),
 and `correlateHistoricalAssignments`, `forcedAssignment`, and `UpdateGroupUUIDs`
 in [incidents.go](../pkg/processor/incidents.go).
@@ -1128,7 +1137,8 @@ covered or that cluster-level verification has passed:
 | YAML priority scalars and matcher reuse | `TestParseRulesConfigPriority`, `TestLabelMatcherReuseAcrossBatches` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 | Reload and historical identity | `TestProcessorReloadsMatchersOnRuleChange`, `TestProcessorReloadAfterEmptyPoll`, `TestAdoptRulesDeduplicatesLabelMatchers`, `TestProcessorReloadKeepsAssignmentsWhenExclusionRemoved`, `TestProcessorFailedReloadDoesNotPublishPartialState`, `TestRestartAfterRuleChangePreservesAssignments`, `TestHistoricalAssignmentCorrelation` in [processor_test.go](../pkg/processor/processor_test.go) |
 | Poll-to-poll identity and historical interval selection | `TestProcessorPreservesNewAssignmentsAfterReload`, `TestProcessorAssignmentMemoScope`, `TestProcessorLiveAssignmentPrecedesOlderHistory`, `TestRestartPrefersActualAssignmentInterval`, `TestForcedAssignmentPrefersCoverageAndRejectsAmbiguity` in [identity_test.go](../pkg/processor/identity_test.go) |
-| Mixed-member reload and duplicate-name rejection | `TestAdoptRulesUsesAllMembersForTemporalMatchers` in [processor_test.go](../pkg/processor/processor_test.go); `TestParseRulesConfigRejectsDuplicateNames` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go); `TestRulesWatcherKeepsSnapshotOnDuplicateNames` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
+| Mixed-member reload and recovery | `TestAdoptRulesUsesAllMembersForTemporalMatchers` in [processor_test.go](../pkg/processor/processor_test.go); `TestRestartUsesAllMembersForTemporalMatchers` in [recovery_test.go](../pkg/processor/recovery_test.go), including Watchdog, historical references, window boundaries and live reuse after pruning |
+| Duplicate-name rejection | `TestParseRulesConfigRejectsDuplicateNames` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go); `TestRulesWatcherKeepsSnapshotOnDuplicateNames` in [rules_watcher_test.go](../pkg/processor/rules_watcher_test.go) |
 | Exact retention beyond five days | `TestExactFallbackBeyondFiveDaysRestoresRecentPrecedence`, `TestExactStrategyRetentionIsScoped` in [rules_schema_test.go](../pkg/processor/rules_schema_test.go) |
 | Dedicated-cluster reload and restoration | [rules_reload_test.go](../test/integration/tests/rules_reload_test.go); new-alert adoption probe plus independent ConfigMap restoration; see [integration setup](../test/integration/README.md#rules-reload-lifecycle) |
 | Startup failure without rules | `TestStartServerFailsBeforeServingWithoutRules` in [server_test.go](../pkg/server/server_test.go) |
