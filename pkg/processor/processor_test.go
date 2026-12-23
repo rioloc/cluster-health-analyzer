@@ -1124,3 +1124,76 @@ func TestReloadAfterQueryOutage(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessorRapidRevert(t *testing.T) {
+	start := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		adopt, failQuery bool
+	}{
+		{name: "published only"},
+		{name: "adopted", adopt: true},
+		{name: "adopted before query failure", adopt: true, failQuery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := testRulesWatcher(t)
+			store := w.informers[DefaultRulesConfigMapName].GetStore()
+			publish := func(strategy string) *RulesSnapshot {
+				t.Helper()
+				require.NoError(t, store.Update(testDefaultRulesConfigMap(t, testRulesYAML("custom", strategy))))
+				w.rebuild()
+				return w.GetSnapshot()
+			}
+			original := publish(testNodeStrategy)
+			p, poll := newPollingProcessor(t, original)
+			p.rulesSource = w.GetSnapshot
+			gc := p.groupsCollection
+			x := poll(start, model.LabelSet{"alertname": "A", "node": "n1"})["A"]
+			require.NotEmpty(t, x)
+			poll(start.Add(30 * time.Second))
+			require.NotNil(t, p.assignedAlerts)
+			require.Empty(t, p.assignedAlerts)
+			require.Len(t, gc.Groups, 1)
+			matcher := gc.Groups[0]
+
+			namespace := publish("  - match:\n      allOf: [namespace]\n    within: 24h\n    from: start\n")
+			require.NotEqual(t, original, namespace)
+			if tc.adopt {
+				at := start.Add(time.Minute)
+				if tc.failQuery {
+					outage := errors.New("query unavailable")
+					p.loader.(*mocks.MockPrometheusLoader).EXPECT().LoadQuery(gomock.Any(), `ALERTS{alertstate="firing"}`, at).Return(nil, outage)
+					_, err := p.loadAlerts(context.Background(), at)
+					require.ErrorIs(t, err, outage)
+				} else {
+					poll(at)
+				}
+				require.Same(t, namespace, p.groupsCollection.rules)
+				require.Empty(t, p.groupsCollection.Groups)
+			}
+			reverted := publish(testNodeStrategy)
+			require.Equal(t, original, reverted)
+			require.NotSame(t, original, reverted)
+			b := model.LabelSet{"alertname": "B", "node": "n1"}
+			y := poll(start.Add(2*time.Minute), b)["B"]
+			require.NotEmpty(t, y)
+			require.Len(t, p.groupsCollection.Groups, 1)
+			if tc.adopt {
+				require.NotEqual(t, x, y)
+				require.NotSame(t, gc, p.groupsCollection)
+				require.Same(t, reverted, p.groupsCollection.rules)
+			} else {
+				require.Equal(t, x, y)
+				require.Same(t, gc, p.groupsCollection)
+				require.Same(t, original, gc.rules)
+				require.Same(t, matcher, gc.Groups[0])
+			}
+			later := start.Add(3 * time.Minute)
+			ids := poll(later, b, model.LabelSet{"alertname": "C", "node": "n1"})
+			require.Equal(t, y, ids["B"])
+			require.Equal(t, y, ids["C"])
+			require.Len(t, p.groupsCollection.Groups, 1)
+			require.Equal(t, model.TimeFromUnixNano(later.UnixNano()), p.groupsCollection.Groups[0].referenceTime())
+		})
+	}
+}

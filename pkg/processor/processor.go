@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"sync"
 	"time"
 
@@ -377,8 +378,9 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 		// the PREVIOUS batch. After initialization that memo is still nil:
 		// adopting there would erase the recovered identities. An empty but
 		// non-nil memo means recordAssignments ran, so adoption is safe.
-		adopt := p.groupsCollection != nil && p.groupsCollection.rules != rules &&
-			p.assignedAlerts != nil
+		// A revert between polls can republish equivalent rules at a new address.
+		adopt := p.groupsCollection != nil && p.assignedAlerts != nil &&
+			p.groupsCollection.rules != rules && !reflect.DeepEqual(p.groupsCollection.rules, rules)
 		if adopt {
 			if err := p.adoptRules(rules, t); err != nil {
 				p.stateMu.Unlock()
