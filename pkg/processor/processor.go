@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
-	"sync"
 	"time"
 
 	"github.com/openshift/cluster-health-analyzer/pkg/alertmanager"
@@ -44,10 +43,7 @@ type processor struct {
 	loader           prom.Loader
 	amLoader         alertmanager.Loader
 	groupsCollection *GroupsCollection
-	// stateMu guards groupsCollection against concurrent reads from debug
-	// snapshots while the processing loop mutates it.
-	stateMu     sync.RWMutex
-	rulesSource func() *RulesSnapshot
+	rulesSource      func() *RulesSnapshot
 
 	// assignedAlerts preserves continuously observed identities across polls
 	// and supplies the firing alerts used to rebuild matchers on reload.
@@ -157,9 +153,7 @@ func (p *processor) InitGroupsCollection(ctx context.Context, start, end time.Ti
 	// map, so consumers see stable group-ids across restarts.
 	slog.Info("Updating group-ids")
 	groups.UpdateGroupUUIDs(healthMapRV)
-	p.stateMu.Lock()
 	p.groupsCollection = groups
-	p.stateMu.Unlock()
 
 	return nil
 }
@@ -261,9 +255,6 @@ func (p *processor) recordAssignments(alerts []model.LabelSet, t time.Time) {
 // shortcut: assignments of alerts that resolved before the rules change are
 // not recovered on reload; a re-firing resolved alert can get a new incident
 // until restart-time identity recovery is improved.
-// adoptRules requires the caller to hold p.stateMu: it swaps the collection
-// and the recorded assignments atomically. Moving the lock inside would
-// deadlock, since loadAlerts already holds it across the whole batch.
 func (p *processor) adoptRules(rules *RulesSnapshot, t time.Time) error {
 	slog.Info("IncidentRules changed, adopting new rules without reclassifying incidents")
 	groups, err := NewGroupsCollection(rules)
@@ -373,7 +364,6 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 		if rules == nil || len(rules.rules) == 0 {
 			return nil, fmt.Errorf("no valid IncidentRules loaded")
 		}
-		p.stateMu.Lock()
 		// Adoption rebuilds the collection from the recorded assignments of
 		// the PREVIOUS batch. After initialization that memo is still nil:
 		// adopting there would erase the recovered identities. An empty but
@@ -383,11 +373,9 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 			p.groupsCollection.rules != rules && !reflect.DeepEqual(p.groupsCollection.rules, rules)
 		if adopt {
 			if err := p.adoptRules(rules, t); err != nil {
-				p.stateMu.Unlock()
 				return nil, fmt.Errorf("failed to adopt IncidentRules: %w", err)
 			}
 		}
-		p.stateMu.Unlock()
 	}
 	alerts, err := p.loader.LoadQuery(ctx, `ALERTS{alertstate="firing"}`, t)
 	if err != nil {
@@ -395,12 +383,8 @@ func (p *processor) loadAlerts(ctx context.Context, t time.Time) ([]model.LabelS
 	}
 
 	if p.groupsCollection != nil {
-		// Hold the write lock for the whole batch: the collection and the
-		// recorded assignments mutate together and debug snapshots read both.
-		p.stateMu.Lock()
 		alerts = p.assignAlertsToGroups(alerts, t)
 		p.recordAssignments(alerts, t)
-		p.stateMu.Unlock()
 	}
 
 	alerts, err = p.evaluateSilences(alerts)
