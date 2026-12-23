@@ -44,6 +44,7 @@ func testRulesWatcher(t *testing.T, objects ...runtime.Object) (*RulesWatcher, *
 func TestRulesWatcherStartRequiresValidRules(t *testing.T) {
 	for name, rulesYAML := range map[string]string{
 		"missing":         "",
+		"null exclusion":  testRulesYAML("tenant", testNullExclusionStrategy),
 		"duplicate names": testRulesYAML("same", testNodeStrategy) + "- name: same\n  strategies:\n" + testNodeStrategy,
 		"invalid":         testRulesYAML("invalid", "  - match:\n      exact: true\n      allOf: [node]\n    within: 24h\n    from: end\n"),
 		"valid":           testRulesYAML("custom", testNodeStrategy),
@@ -283,4 +284,39 @@ func TestRulesWatcherStartRequiresDefaultRules(t *testing.T) {
 	defer cancel()
 	err := watcher.Start(ctx)
 	require.ErrorContains(t, err, "missing default IncidentRules")
+}
+
+const testNullExclusionStrategy = testNodeStrategy + "    excludeAlerts: [{alertname: A, namespace: null}]\n"
+
+func TestRulesWatcherStartsWithoutCustomNullExclusion(t *testing.T) {
+	defaults := testDefaultRulesConfigMap(t, testRulesYAML("default", testNodeStrategy))
+	custom := testConfigMap(t, CustomRulesConfigMapName, testRulesYAML("custom", testNullExclusionStrategy))
+	watcher, _ := testRulesWatcher(t, defaults, custom)
+	require.NoError(t, watcher.Start(t.Context()))
+	rules := watcher.GetSnapshot().rules
+	require.Len(t, rules, 1)
+	require.Equal(t, "default", rules[0].Name)
+}
+
+func TestRulesWatcherKeepsSnapshotOnNullExclusion(t *testing.T) {
+	watcher, _ := testRulesWatcher(t)
+	for _, name := range watchedConfigMaps() {
+		store := watcher.informers[name].GetStore()
+		require.NoError(t, store.Add(testConfigMap(t, name, testRulesYAML(name, testNodeStrategy))))
+	}
+	watcher.rebuild()
+	for _, name := range watchedConfigMaps() {
+		previous := watcher.GetSnapshot()
+		require.Len(t, previous.rules, 2)
+		store := watcher.informers[name].GetStore()
+		require.NoError(t, store.Update(testConfigMap(t, name, testRulesYAML(name, testNullExclusionStrategy))))
+		watcher.rebuild()
+		require.Same(t, previous, watcher.GetSnapshot())
+		fixed := testNodeStrategy + "    excludeAlerts: [{alertname: A, namespace: prod}]\n"
+		require.NoError(t, store.Update(testConfigMap(t, name, testRulesYAML(name, fixed))))
+		watcher.rebuild()
+		updated := watcher.GetSnapshot()
+		require.NotSame(t, previous, updated)
+		require.Len(t, updated.rules, 2)
+	}
 }

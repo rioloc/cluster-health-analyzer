@@ -553,3 +553,48 @@ func TestSameBatchMatchExtendsTemporalWindow(t *testing.T) {
 	require.Equal(t, id, grouped[0].GroupMatcher.RootGroupID,
 		"an alert arriving at the incident's extended end must join it")
 }
+
+func TestParseRulesConfigExclusionNull(t *testing.T) {
+	prefix := testRulesYAML("first", testNodeStrategy+"    excludeAlerts: &missing null\n") + "- name: second\n  strategies:\n" + testNodeStrategy + "    excludeAlerts:\n      - alertname: A\n      - "
+	for name, selector := range map[string]string{
+		"null":          "namespace: null",
+		"tilde":         "namespace: ~",
+		"omitted block": "namespace:",
+		"omitted flow":  "{namespace: }",
+		"tagged":        "namespace: !!null null",
+		"alias":         "namespace: *missing",
+		"merge":         "{<<: {namespace: null}}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rules, err := parseRulesConfig([]byte(prefix + selector))
+			require.ErrorContains(t, err, "excludeAlerts")
+			require.ErrorContains(t, err, "namespace")
+			require.Nil(t, rules)
+		})
+	}
+	for _, selector := range []string{"null", "{}", "{namespace: prod, namespace: dev}", "namespace: prod\n    unknown: true"} {
+		rules, err := parseRulesConfig([]byte(prefix + selector))
+		require.Error(t, err, selector)
+		require.Nil(t, rules)
+	}
+	for selector, want := range map[string]model.LabelValue{
+		`namespace: ""`:           "",
+		`namespace: "null"`:       "null",
+		`namespace: "~"`:          "~",
+		"namespace: prod":         "prod",
+		"{<<: {namespace: prod}}": "prod",
+	} {
+		rules, err := parseRulesConfig([]byte(prefix + selector))
+		require.NoError(t, err)
+		require.Equal(t, model.LabelSet{"namespace": want}, rules[1].Strategies[0].Excluded[1].Labels)
+	}
+}
+
+func TestLoadRulesFileRejectsNullExclusion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	manifest := fmt.Sprintf("kind: ConfigMap\ndata:\n  rules.yaml: %q\n", testRulesYAML("tenant", testNullExclusionStrategy))
+	require.NoError(t, os.WriteFile(path, []byte(manifest), 0600))
+	snapshot, err := LoadRulesFile(path)
+	require.ErrorContains(t, err, "excludeAlerts")
+	require.Nil(t, snapshot)
+}

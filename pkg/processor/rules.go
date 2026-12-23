@@ -187,9 +187,17 @@ type rulesConfig struct {
 }
 
 type ruleConfig struct {
-	Name       string         `json:"name" yaml:"name"`
-	Priority   yaml.Node      `json:"priority,omitempty" yaml:"priority,omitempty"`
-	Strategies []StrategySpec `json:"strategies" yaml:"strategies"`
+	Name       string           `json:"name" yaml:"name"`
+	Priority   yaml.Node        `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Strategies []strategyConfig `json:"strategies" yaml:"strategies"`
+}
+
+type strategyConfig struct {
+	Within string                 `yaml:"within"`
+	From   string                 `yaml:"from"`
+	Match  map[string]interface{} `yaml:"match"`
+	// Pointers distinguish YAML null from an explicitly empty label value.
+	ExcludeAlerts []map[model.LabelName]*model.LabelValue `yaml:"excludeAlerts,omitempty"`
 }
 
 // parseRulesConfig parses the `rules.yaml` payload of the analyzer ConfigMap
@@ -225,7 +233,22 @@ func parseRulesConfig(data []byte) ([]*parsedRule, error) {
 				return nil, fmt.Errorf("invalid rule %d: priority: %w", i, err)
 			}
 		}
-		rule, err := parseRule(entry.Name, IncidentRuleSpec{Priority: priority, Strategies: entry.Strategies})
+		spec := IncidentRuleSpec{Priority: priority}
+		for j, strategy := range entry.Strategies {
+			s := StrategySpec{Within: strategy.Within, From: strategy.From, Match: strategy.Match}
+			for _, selector := range strategy.ExcludeAlerts {
+				labels := make(model.LabelSet, len(selector))
+				for key, value := range selector {
+					if value == nil {
+						return nil, fmt.Errorf("invalid rule %d: strategy %d: excludeAlerts label %q cannot be null", i, j, key)
+					}
+					labels[key] = *value
+				}
+				s.ExcludeAlerts = append(s.ExcludeAlerts, labels)
+			}
+			spec.Strategies = append(spec.Strategies, s)
+		}
+		rule, err := parseRule(entry.Name, spec)
 		if err != nil {
 			return nil, fmt.Errorf("invalid rule %d: %w", i, err)
 		}
