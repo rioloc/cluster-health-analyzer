@@ -62,7 +62,7 @@ $(GOVULNCHECK):
 .PHONY: test
 test:
 	go test -race $$(go list ./... | grep -v /test/integration)
-	go test -race -tags testonly ./cmd/serve ./cmd/mcp
+	go test -race -tags testonly ./cmd/serve ./cmd/mcp ./pkg/server
 
 ## test-verbose> run unit tests with verbose output (excludes integration tests)
 .PHONY: test-verbose

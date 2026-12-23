@@ -7,7 +7,7 @@ binaries.
 
 ## `/debug/incident-state`
 
-Returns the processor's complete in-memory matcher state as JSON. It is the
+Returns the processor's matcher snapshot as JSON. It is the
 tool for understanding the **matcher lifecycle**: which incidents exist,
 which matchers (label selectors and temporal windows) they carry, how their
 time references move, what gets pruned, and what a live rules reload
@@ -15,17 +15,17 @@ regenerates.
 
 ### Availability
 
-The endpoint is included only in builds compiled with the `testonly` tag:
+The endpoint is included only with incident detection enabled in `testonly` builds:
 
 ```sh
-make run              # go run -tags testonly — includes the endpoint
 make build-dev-image  # dev container image — includes the endpoint
 make build            # production binary — endpoint absent (no-op registration)
 ```
 
-When served through the API server, the endpoint inherits the same TLS and
-authentication as `/metrics`. With `make run`, authentication is disabled
-for testing.
+The endpoint inherits the same TLS, authentication and authorization settings
+as `/metrics`. Follow the [local startup procedure](incident-rules-config-map.md#namespace-selection)
+instead of plain `make run`. The development bypass disables authentication
+and authorization; use it only in an isolated environment.
 
 To check which flavor a binary is, run `cluster-health-analyzer version`:
 it prints the version and `dev build` (testonly tag, endpoint included) or
@@ -38,37 +38,36 @@ from a container image.
 
 | Field | Meaning |
 |---|---|
-| `groups` | Every matcher currently held in memory, one entry per matcher (an incident typically has several). |
+| `groups` | Registered matchers in `Groups`, one entry per matcher (an incident typically has several). |
 | `assignments` | Recovered or reload-preserved alert-to-incident assignments, with the exact labels that anchor them. |
-| `forced_roots` | Shared root matchers created for recovered incident IDs. |
+| `forced_roots` | Synthetic anchors for recovered or reload-preserved incident IDs, not registered matching candidates. |
 
 Each entry in `groups`:
 
 | Field | Meaning |
 |---|---|
-| `group_id` | Matcher's own ID. Empty for non-root matchers: only `root_group_id` is set on doors attached to an incident. |
+| `group_id` | May be empty or equal to `root_group_id`, even for regenerated label selectors. It does not identify a root. |
 | `root_group_id` | The incident ID the matcher belongs to (`group_id` in `cluster_health_components_map`). |
 | `strategy` | The rule and strategy that produced the matcher: `rule_name`, `priority`, `operator` (`exact`, `allOf`, `anyOf`, or empty for time-only), `keys`, `within`, `retention`, `from`, `expand`. |
 | `start`, `modified`, `end` | The matcher's timeline, as maintained by processing. |
-| `reference_time` | The time `within` is measured from: `end` for `from: end` strategies, `modified` for `from: start`. Zero for matchers without a strategy (for example Watchdog roots). |
+| `reference_time` | The time `within` is measured from: `end` for `from: end` strategies, `modified` for `from: start`. Zero for matchers without a strategy (for example synthetic forced roots). |
 | `selectors` | Label selectors of the matcher, as label/value maps. Absent for time-only matchers, which accept any alert within their window. |
 
 Each entry in `assignments`:
 
 | Field | Meaning |
 |---|---|
-| `labels` | Complete alert labels of the assignment. An alert with exactly these labels keeps its incident. |
+| `labels` | Complete alert labels used to match the assignment over its time range. |
 | `start`, `end` | Time range the assignment covers. |
 | `incident_id` | The incident the alert is anchored to. |
 
 ### How to read the lifecycle
 
-The endpoint shows the **state**; transitions are inferred by polling and
-diffing. For example:
+The snapshot does not include the previous poll's live assignment memo or
+prove that polling is up to date. After local startup, compare snapshots in
+another terminal to infer transitions:
 
 ```sh
-make proxy
-make run
 watch -n 5 'curl -sk https://localhost:8443/debug/incident-state | jq'
 ```
 
@@ -76,8 +75,8 @@ What to look for:
 
 - **Incident creation** — a new `root_group_id` appears with its initial
   matchers. Time-only matchers show no `selectors`.
-- **Window movement** — each processed observation updates `modified`
-  (`from: start`) or `end` (`from: end`), moving `reference_time` forward.
+- **Window movement** — when a matcher is updated, its `reference_time` follows
+  `modified` (`from: start`) or `end` (`from: end`).
   A matcher stops moving once no observation updates it, even if the incident
   is still active through other matchers or forced assignments. Compare the
   registered matcher's reference, not just the synthetic forced root's times;
@@ -87,13 +86,10 @@ What to look for:
   `max(120h, within)` for exact; exact alternatives sharing a timeline retain
   the longest lifetime among them. See
   [retention and pruning](incident-rules-config-map.md#retention-and-pruning).
-- **Rules reload** — after a valid ConfigMap change, the same
-  `root_group_id`s reappear with regenerated matchers and time references
-  reset to the reload time. This is the state behind
-  [temporal absorption after a reload](incident-rules-config-map.md#temporal-absorption-after-a-reload):
-  an incident that is still firing keeps a time-only matcher that can
-  capture re-firing or unrelated alerts within `within`, despite the new
-  rules.
+- **Rules reload** — when the processor adopts changed rules, it preserves
+  known firing incidents and regenerates eligible matchers at adoption time.
+  A new time-only matcher can [absorb other alerts](incident-rules-config-map.md#temporal-absorption-after-a-reload)
+  within its window.
 - **Restart** — `assignments` shows which historical alert-to-incident
   assignments were recovered from `ALERTS` and
   `cluster_health_components_map` history.
