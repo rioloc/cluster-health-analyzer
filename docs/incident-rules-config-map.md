@@ -415,14 +415,39 @@ CHA selects the ConfigMap namespace in this order:
    `/var/run/secrets/kubernetes.io/serviceaccount/namespace`, if readable and nonempty.
 3. `default`.
 
-The kubeconfig context's namespace is **not** used. In a pod, putting the ConfigMap
-in the pod's namespace normally requires no override. For local execution, set the
-variable explicitly; the usual Kubernetes credentials and metrics-backend access
-are still required:
+The kubeconfig context's namespace is **not** used. In a pod, putting both
+ConfigMaps in the pod's namespace normally requires no override.
+`INCIDENT_RULES_NAMESPACE` selects the namespace, not the credentials. Without
+`--kubeconfig`, CHA uses in-cluster credentials, so setting the variable alone
+is not enough to use `make run` outside a pod.
+
+For local incident detection, first check these prerequisites:
+
+- The selected namespace contains `cluster-health-analyzer-default-rules` with
+  a valid `rules.yaml` key. `cluster-health-analyzer-custom-rules` is optional.
+  You need Kubernetes API access to read both ConfigMaps and to list and watch
+  them by name in that namespace.
+- Thanos and Alertmanager are reachable. Run `make proxy` in another terminal
+  using the same cluster context, or set `PROM_URL` and `ALERTMANAGER_URL` to
+  reachable endpoints. The proxy does not replace Kubernetes API access.
+
+Run this command from the repository root **only on an isolated development
+machine or network**. It disables HTTP authentication and authorization and
+may listen beyond loopback. Do not expose it as a service.
 
 ```sh
-INCIDENT_RULES_NAMESPACE=openshift-cluster-health-analyzer make run
+INCIDENT_RULES_NAMESPACE=openshift-cluster-health-analyzer \
+  go run -tags testonly ./main.go serve \
+    --disable-auth-for-testing \
+    --kubeconfig "$HOME/.kube/config" \
+    --disable-components-health
 ```
+
+Adjust the namespace and kubeconfig path for your installation. Pass a single
+readable file with the correct context, not a `KUBECONFIG` list of paths.
+To evaluate component health too, replace `--disable-components-health` with
+`--components /path/to/components.yaml` pointing to the configuration file,
+not the ConfigMap manifest.
 
 For a deployment, the equivalent container environment entry is:
 
