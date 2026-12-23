@@ -118,3 +118,75 @@ func TestRestartUsesAllMembersForTemporalMatchers(t *testing.T) {
 		}
 	}
 }
+
+func initKnownFirst(t *testing.T, p *processor, minutes int, history ...utils.RelativeInterval) time.Time {
+	t.Helper()
+	origin := time.Date(2024, 7, 1, 10, 0, 0, 0, time.UTC)
+	now := origin.Add(time.Duration(minutes) * time.Minute)
+	start := now.Add(-168 * time.Hour)
+	mapping := utils.RelativeInterval{Labels: model.LabelSet{"src_alertname": "A", "group_id": "id"}}
+	for _, interval := range history {
+		if interval.Labels["alertname"] == "A" {
+			mapping.End = interval.End
+			if ns := interval.Labels["namespace"]; ns != "" {
+				mapping.Labels["src_namespace"] = ns
+			}
+		}
+	}
+	at := model.TimeFromUnixNano(origin.UnixNano())
+	loader := p.loader.(*mocks.MockPrometheusLoader)
+	loader.EXPECT().LoadAlertsRange(gomock.Any(), start, now, time.Minute).
+		Return(utils.RelativeIntervalsToRangeVectors(history, at, time.Minute), nil)
+	loader.EXPECT().LoadVectorRange(gomock.Any(), ClusterHealthComponentsMap, start, now, time.Minute).
+		Return(utils.RelativeIntervalsToRangeVectors([]utils.RelativeInterval{mapping}, at, time.Minute), nil)
+	require.NoError(t, p.InitGroupsCollection(context.Background(), start, now, time.Minute))
+	return now
+}
+
+func TestKnownFirstDefault(t *testing.T) {
+	a := model.LabelSet{"alertname": "A", "namespace": "prod", "node": "n1"}
+	b := model.LabelSet{"alertname": "B", "namespace": "prod", "node": "n2"}
+	for _, batch := range [][]model.LabelSet{{a, b}, {b, a}} {
+		t.Run(string(batch[0]["alertname"])+" first", func(t *testing.T) {
+			p, poll := newPollingProcessor(t, newTestGroupsCollection(t).rules)
+			now := initKnownFirst(t, p, 1500, utils.RelativeInterval{Labels: maps.Clone(a), End: 1501})
+			for _, offset := range []time.Duration{30 * time.Second, time.Minute} {
+				ids := poll(now.Add(offset), batch...)
+				require.Len(t, p.assignedAlerts, 2)
+				require.Equal(t, map[model.LabelValue]model.LabelValue{"A": "id", "B": "id"}, ids)
+			}
+		})
+	}
+}
+
+func TestKnownFirstLive(t *testing.T) {
+	a := model.LabelSet{"alertname": "A", "node": "n1"}
+	b := model.LabelSet{"alertname": "B", "node": "n1"}
+	c := model.LabelSet{"alertname": "C", "node": "n2"}
+	for _, batch := range [][]model.LabelSet{{a, b, c}, {b, a, c}} {
+		t.Run(string(batch[0]["alertname"])+" first", func(t *testing.T) {
+			p, poll := newPollingProcessor(t, testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"1m","from":"start"}]}`))
+			now := initKnownFirst(t, p, 20, utils.RelativeInterval{Labels: maps.Clone(a), End: 21})
+			ids := poll(now.Add(30*time.Second), batch...)
+			require.Len(t, p.assignedAlerts, 3)
+			require.Equal(t, model.LabelValue("id"), ids["A"])
+			require.Equal(t, model.LabelValue("id"), ids["B"])
+			require.NotEmpty(t, ids["C"])
+			require.NotEqual(t, ids["A"], ids["C"])
+		})
+	}
+}
+
+func TestKnownFirstReplay(t *testing.T) {
+	a := utils.RelativeInterval{Labels: model.LabelSet{"alertname": "A", "node": "n1"}, End: 2}
+	b := utils.RelativeInterval{Labels: model.LabelSet{"alertname": "B", "node": "n1"}, End: 21}
+	for _, history := range [][]utils.RelativeInterval{{a, b}, {b, a}} {
+		t.Run(string(history[0].Labels["alertname"])+" first", func(t *testing.T) {
+			p, poll := newPollingProcessor(t, testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"1m","from":"end"}]}`))
+			now := initKnownFirst(t, p, 20, history...)
+			ids := poll(now.Add(30*time.Second), model.LabelSet{"alertname": "C", "node": "n1"})
+			require.Len(t, p.assignedAlerts, 1)
+			require.Equal(t, model.LabelValue("id"), ids["C"])
+		})
+	}
+}

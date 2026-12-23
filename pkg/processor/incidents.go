@@ -299,35 +299,44 @@ func (gc *GroupsCollection) PruneGroups(t time.Time) {
 
 func (gc *GroupsCollection) tryMatchIntervals(intervals []Interval, assignments map[string]string) ([]GroupedInterval, []Interval) {
 	var ret []GroupedInterval
-	var unmatched []Interval
+	applyMatch := func(i Interval, matchedGroup *GroupMatcher) {
+		matchedGroup.update(i)
+		ret = append(ret, gc.addIntervalsGroups([]Interval{i}, matchedGroup)...)
+	}
+
+	// Refresh known members before new alerts consult the shared matchers.
+	var deferred []Interval
 	for _, i := range intervals {
 		var id string
 		if assignments != nil {
 			id = assignments[i.Metric.String()]
 		}
-		var matchedGroup *GroupMatcher
 		if root := gc.forcedAssignment(i, id); root != nil {
-			// Recovered history takes precedence over rules, not a newer live assignment.
-			matchedGroup = root
-		} else {
-			// Keep the identity, but update a real eligible matcher when one exists.
-			matchedGroup = gc.bestMatch(i, id)
-			if matchedGroup == nil && id != "" {
-				matchedGroup = &GroupMatcher{
-					GroupID: id, RootGroupID: id,
-					matcherTimeline: &matcherTimeline{Start: i.Start, Modified: i.Start, End: i.End},
-				}
-			}
-		}
-		if matchedGroup == nil {
-			unmatched = append(unmatched, i)
+			applyMatch(i, root)
 			continue
 		}
+		if id == "" {
+			deferred = append(deferred, i)
+			continue
+		}
+		// Keep the identity, but update a real eligible matcher when one exists.
+		matchedGroup := gc.bestMatch(i, id)
+		if matchedGroup == nil {
+			matchedGroup = &GroupMatcher{
+				GroupID: id, RootGroupID: id,
+				matcherTimeline: &matcherTimeline{Start: i.Start, Modified: i.Start, End: i.End},
+			}
+		}
+		applyMatch(i, matchedGroup)
+	}
 
-		matchedGroup.update(i)
-
-		newGroupedIntervals := gc.addIntervalsGroups([]Interval{i}, matchedGroup)
-		ret = append(ret, newGroupedIntervals...)
+	unmatched := deferred[:0]
+	for _, i := range deferred {
+		if match := gc.bestMatch(i, ""); match != nil {
+			applyMatch(i, match)
+		} else {
+			unmatched = append(unmatched, i)
+		}
 	}
 	return ret, unmatched
 }
