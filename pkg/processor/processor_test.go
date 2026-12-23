@@ -450,7 +450,7 @@ func TestAdoptRulesDeduplicatesLabelMatchers(t *testing.T) {
 		return out
 	}
 	assigned := gc.ProcessAlertsBatch(batch(), now)
-	p := &processor{groupsCollection: gc, assignedAlerts: assigned}
+	p := &processor{groupsCollection: gc, assignedAlerts: assigned, assignedAt: now}
 	replacement := testRules(t, `{"strategies":[{"match":{"allOf":["tenant"]},"within":"24h","from":"start"},{"match":{"allOf":["tenant"]},"within":"48h","from":"end"}]}`)
 	for n := 1; n <= 2; n++ {
 		at := now.Add(time.Duration(n) * time.Minute)
@@ -470,12 +470,14 @@ func TestProcessorReloadsMatchersOnRuleChange(t *testing.T) {
 	original := newTestGroupsCollection(t)
 	now := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
 	// A was assigned to an incident by the previous batch under the default rules.
-	assigned := original.ProcessAlertsBatch([]model.LabelSet{{"alertname": "A", "namespace": "same", "node": "n0"}}, now.Add(-time.Hour))
+	assignedAt := now.Add(-time.Minute)
+	assigned := original.ProcessAlertsBatch([]model.LabelSet{{"alertname": "A", "namespace": "same", "node": "n0"}}, assignedAt)
 	originalID := string(assigned[0]["group_id"])
 	replacement := testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"24h","from":"start"}]}`)
 	p := &processor{
 		loader: loader, amLoader: am, groupsCollection: original,
 		rulesSource: func() *RulesSnapshot { return replacement },
+		assignedAt:  assignedAt,
 		assignedAlerts: []model.LabelSet{
 			{"alertname": "A", "namespace": "same", "node": "n0", "group_id": model.LabelValue(originalID)},
 		},
@@ -513,12 +515,14 @@ func TestProcessorReloadsMatchersOnRuleChange(t *testing.T) {
 func TestAdoptRulesKeepsWatchdogSafeguard(t *testing.T) {
 	original := newTestGroupsCollection(t)
 	now := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
-	assigned := original.ProcessAlertsBatch([]model.LabelSet{{"alertname": "Watchdog", "namespace": "openshift-monitoring"}}, now.Add(-time.Hour))
+	assignedAt := now.Add(-time.Minute)
+	assigned := original.ProcessAlertsBatch([]model.LabelSet{{"alertname": "Watchdog", "namespace": "openshift-monitoring"}}, assignedAt)
 	id := string(assigned[0]["group_id"])
 	replacement := testRules(t, `{"strategies":[{"match":{"exact":true},"within":"24h","from":"end"},{"match":{},"within":"15m","from":"start"}]}`)
 	p := &processor{
 		groupsCollection: original,
 		rulesSource:      func() *RulesSnapshot { return replacement },
+		assignedAt:       assignedAt,
 		assignedAlerts: []model.LabelSet{
 			{"alertname": "Watchdog", "namespace": "openshift-monitoring", "group_id": model.LabelValue(id)},
 		},
@@ -567,6 +571,7 @@ func TestAdoptRulesFiltersTemporalMatchersByClaim(t *testing.T) {
 
 	p := &processor{
 		groupsCollection: gc,
+		assignedAt:       start,
 		assignedAlerts: []model.LabelSet{
 			{"alertname": "NodeError", "namespace": "om", "tenant": "t1", "group_id": model.LabelValue(id)},
 		},
@@ -630,9 +635,10 @@ func TestAdoptRulesKeepsWatchdogSafeguardThroughNextBatch(t *testing.T) {
 	am := mocks.NewMockAlertManagerLoader(ctrl)
 	original := newTestGroupsCollection(t)
 	now := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+	assignedAt := now.Add(-time.Minute)
 	assigned := original.ProcessAlertsBatch([]model.LabelSet{
 		{"alertname": "Watchdog", "namespace": "openshift-monitoring"},
-	}, now.Add(-time.Hour))
+	}, assignedAt)
 	id := string(assigned[0]["group_id"])
 	require.NotEmpty(t, id)
 	// A time-only strategy is the most aggressive one: without the safeguard
@@ -641,6 +647,7 @@ func TestAdoptRulesKeepsWatchdogSafeguardThroughNextBatch(t *testing.T) {
 	p := &processor{
 		loader: loader, amLoader: am, groupsCollection: original,
 		rulesSource: func() *RulesSnapshot { return replacement },
+		assignedAt:  assignedAt,
 		assignedAlerts: []model.LabelSet{
 			{"alertname": "Watchdog", "namespace": "openshift-monitoring", "group_id": model.LabelValue(id)},
 		},
@@ -681,6 +688,7 @@ func TestAdoptRulesDoesNotDuplicateTemporalMatchers(t *testing.T) {
 
 	p := &processor{
 		groupsCollection: gc,
+		assignedAt:       start,
 		assignedAlerts: []model.LabelSet{
 			func() model.LabelSet { l := maps.Clone(labels); l["group_id"] = model.LabelValue(id); return l }(),
 		},
@@ -1037,4 +1045,82 @@ func TestRestartAfterRuleChangePreservesAssignments(t *testing.T) {
 	require.Equal(t, "ID-123", byName["A"], "the assigned alert must keep its incident across the restart")
 	require.Equal(t, "ID-123", byName["C"], "a new alert on the same node may join the preserved incident")
 	require.NotEqual(t, "ID-123", byName["D"], "an alert on another node must get a new incident")
+}
+
+func TestReloadAssignmentFreshness(t *testing.T) {
+	start := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		age   time.Duration
+		fresh bool
+	}{
+		{-time.Millisecond, false},
+		{0, true},
+		{9*time.Minute + 59*time.Second, true},
+		{10 * time.Minute, true},
+		{10*time.Minute + time.Millisecond, false},
+		{time.Hour, false},
+	} {
+		t.Run(tc.age.String(), func(t *testing.T) {
+			p, poll := newPollingProcessor(t, testRules(t, `{"strategies":[{"match":{"allOf":["namespace"]},"within":"1m","from":"start"}]}`))
+			x := poll(start, model.LabelSet{"alertname": "A", "namespace": "prod", "node": "n1"})["A"]
+			require.NotEmpty(t, x)
+			replacement := testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"1m","from":"start"}]}`)
+			p.rulesSource = func() *RulesSnapshot { return replacement }
+			ids := poll(start.Add(tc.age),
+				model.LabelSet{"alertname": "B", "namespace": "prod", "node": "n1"},
+				model.LabelSet{"alertname": "C", "namespace": "other", "node": "n1"})
+			require.Same(t, replacement, p.groupsCollection.rules)
+			require.NotEmpty(t, ids["B"])
+			require.Equal(t, ids["B"], ids["C"])
+			if tc.fresh {
+				require.Equal(t, x, ids["B"])
+				return
+			}
+			require.NotEqual(t, x, ids["B"])
+			require.Empty(t, p.groupsCollection.assignments)
+			require.NotContains(t, p.groupsCollection.forcedRoots, string(x))
+			for _, g := range p.groupsCollection.Groups {
+				require.NotEqual(t, string(x), g.RootGroupID)
+			}
+		})
+	}
+}
+
+func TestReloadAfterQueryOutage(t *testing.T) {
+	start := time.Date(2024, 7, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name                                string
+		reloadBeforeError, reloadAfterError bool
+	}{
+		{"no reload", false, false},
+		{"reload after outage", false, true},
+		{"query fails after adoption", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, poll := newPollingProcessor(t, testRules(t, `{"strategies":[{"match":{"allOf":["namespace"]},"within":"1m","from":"start"}]}`))
+			x := poll(start, model.LabelSet{"alertname": "A", "namespace": "prod", "node": "n1"})["A"]
+			require.NotEmpty(t, x)
+			replacement := testRules(t, `{"strategies":[{"match":{"allOf":["node"]},"within":"1m","from":"start"}]}`)
+			if tc.reloadBeforeError {
+				p.rulesSource = func() *RulesSnapshot { return replacement }
+			}
+			at := start.Add(5 * time.Minute)
+			outage := errors.New("query unavailable")
+			p.loader.(*mocks.MockPrometheusLoader).EXPECT().LoadQuery(gomock.Any(), `ALERTS{alertstate="firing"}`, at).Return(nil, outage)
+			_, err := p.loadAlerts(context.Background(), at)
+			require.ErrorIs(t, err, outage)
+			require.Equal(t, start, p.assignedAt)
+			require.Len(t, p.assignedAlerts, 1)
+			require.Equal(t, x, p.assignedAlerts[0]["group_id"])
+			if tc.reloadBeforeError {
+				require.Same(t, replacement, p.groupsCollection.rules)
+			}
+			if tc.reloadAfterError {
+				p.rulesSource = func() *RulesSnapshot { return replacement }
+			}
+			b := poll(start.Add(time.Hour), model.LabelSet{"alertname": "B", "namespace": "prod", "node": "n1"})["B"]
+			require.NotEmpty(t, b)
+			require.NotEqual(t, x, b)
+		})
+	}
 }

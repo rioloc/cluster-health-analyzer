@@ -215,11 +215,18 @@ func dedupHealthMaps(healthMaps []ComponentHealthMap) []ComponentHealthMap {
 	return deduped
 }
 
+func (p *processor) freshAssignedAlerts(t time.Time) []model.LabelSet {
+	if !t.Before(p.assignedAt) && t.Sub(p.assignedAt) <= previousIncidentsTolerance {
+		return p.assignedAlerts
+	}
+	return nil
+}
+
 func (p *processor) assignAlertsToGroups(alerts []model.LabelSet, t time.Time) []model.LabelSet {
 	var assignments map[string]string
-	if !t.Before(p.assignedAt) && t.Sub(p.assignedAt) <= previousIncidentsTolerance {
-		assignments = make(map[string]string, len(p.assignedAlerts))
-		for _, alert := range p.assignedAlerts {
+	if fresh := p.freshAssignedAlerts(t); fresh != nil {
+		assignments = make(map[string]string, len(fresh))
+		for _, alert := range fresh {
 			labels := maps.Clone(alert)
 			delete(labels, "group_id")
 			assignments[labels.String()] = string(alert["group_id"])
@@ -264,7 +271,7 @@ func (p *processor) adoptRules(rules *RulesSnapshot, t time.Time) error {
 	}
 	mt := model.TimeFromUnixNano(t.UnixNano())
 	byID := make(map[string][]model.LabelSet)
-	for _, alert := range p.assignedAlerts {
+	for _, alert := range p.freshAssignedAlerts(t) {
 		id := string(alert["group_id"])
 		labels := maps.Clone(alert)
 		delete(labels, "group_id")
